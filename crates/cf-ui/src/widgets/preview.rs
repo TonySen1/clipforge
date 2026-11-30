@@ -81,11 +81,9 @@ pub fn preview_frame(
     let stage = fit_16_9(rect);
     let image = fit_aspect(stage, frame_aspect);
 
-    // Once a frame is showing there is no drawn frame at all: square corners,
-    // no outline. Rounding clipped the picture's corners, and any border made
-    // the image look boxed in rather than simply present. The inset fill stays
-    // so pillarbox/letterbox bars still have a deliberate colour.
-    painter.rect_filled(stage, 0.0, p.bg_stage_inset);
+    // Pillarbox bars are the stage itself: filling the 16:9 stage first put a
+    // rectangle of `bg_stage_inset` behind portrait footage, which read as a
+    // black box in dark mode and a cream box in light mode.
     painter.add(egui::Shape::image(
         texture.id(),
         image,

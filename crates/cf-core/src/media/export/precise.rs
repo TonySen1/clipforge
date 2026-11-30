@@ -346,6 +346,13 @@ pub fn plan_smart_cut(
         if info.video.pix_fmt.as_deref() != Some("yuv420p") {
             return None;
         }
+        // Pieces are cut at packet boundaries, so a source whose frames are not
+        // stored in presentation order leaves frames pending at every cut: the
+        // join then loses or repeats a few frames and the picture jumps. Only
+        // reorder-free streams can be cut and re-joined frame-exactly.
+        if info.video.has_b_frames > 0 {
+            return None;
+        }
         let codec = match info.video.codec.as_str() {
             "h264" => VideoCodecChoice::H264,
             "hevc" | "h265" => VideoCodecChoice::H265,
@@ -1056,6 +1063,9 @@ mod tests {
         let mut project = Project::empty();
         let id = project.alloc_source_id();
         let mut media = info("a.mp4", 10.0);
+        // The fixture is a real H.264 stream with B-frames; smart cut is only
+        // planned for sources whose packets are in presentation order.
+        media.video.has_b_frames = 0;
         media.duration = Time::from_secs(10.0);
         let mut source = MediaSource::new(
             id,
@@ -1090,6 +1100,39 @@ mod tests {
         assert_eq!(plan.pieces[2].source_out, Time::from_secs(7.0));
         assert_eq!(plan.copied, Time::from_secs(4.0));
         let _ = clip_id;
+    }
+
+    #[test]
+    fn smart_cut_declines_sources_with_b_frames() {
+        // Packets of a reordered stream cannot be cut at arbitrary points
+        // without dropping frames that are still pending, and the join then
+        // shows a hole. Such sources must fall back to a full re-encode.
+        let mut project = Project::empty();
+        let id = project.alloc_source_id();
+        let mut media = info("a.mp4", 10.0);
+        media.video.has_b_frames = 2;
+        media.duration = Time::from_secs(10.0);
+        let mut source = MediaSource::new(
+            id,
+            media,
+            KeyframeIndex::new(vec![
+                Time::ZERO,
+                Time::from_secs(2.0),
+                Time::from_secs(4.0),
+                Time::from_secs(6.0),
+                Time::from_secs(8.0),
+            ]),
+        );
+        source.id = id;
+        project.add_source(source);
+
+        assert!(plan_smart_cut(
+            &project,
+            Time::from_secs(1.0),
+            Time::from_secs(7.0),
+            &PreciseSettings::default()
+        )
+        .is_none());
     }
 
     #[test]

@@ -53,6 +53,10 @@ pub struct VideoStream {
     pub bit_rate: Option<u64>,
     pub nb_frames: Option<u64>,
     pub sample_aspect_ratio: Option<String>,
+    /// Decoder reorder depth. A non-zero value means frames are not stored in
+    /// presentation order, which breaks packet-level cutting; see
+    /// `plan_smart_cut`.
+    pub has_b_frames: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -218,6 +222,7 @@ fn parse_video(stream: &RawStream) -> VideoStream {
         bit_rate: stream.bit_rate.as_deref().and_then(|v| v.parse().ok()),
         nb_frames: stream.nb_frames.as_deref().and_then(|v| v.parse().ok()),
         sample_aspect_ratio: stream.sample_aspect_ratio.clone(),
+        has_b_frames: stream.has_b_frames.unwrap_or(0),
     }
 }
 
@@ -289,6 +294,8 @@ struct RawStream {
     duration: Option<String>,
     bit_rate: Option<String>,
     nb_frames: Option<String>,
+    /// Emitted as a JSON number, unlike the string-encoded fields above.
+    has_b_frames: Option<u32>,
     #[serde(default)]
     side_data_list: Vec<RawSideData>,
     /// Some muxers put rotation in the stream tags instead.

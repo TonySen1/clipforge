@@ -164,7 +164,7 @@ export:
   drift_in: in
   drift_out: out
   cannot_export: Cannot export
-  no_selection: Select a clip to export
+  no_selection: No export plan yet
   start: Start export
   close: Close
   hide: Hide

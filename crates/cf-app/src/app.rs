@@ -345,7 +345,9 @@ impl ClipForgeApp {
                 self.pick_file();
             }
 
-            let can_export = self.selected_clip.is_some() && self.export_running.is_none();
+            // Export covers the whole timeline by default, so a selection is
+            // not a prerequisite: any video clip on the timeline is enough.
+            let can_export = self.duration() > cf_core::Time::ZERO && self.export_running.is_none();
             if widgets::controls::icon_button(
                 ui,
                 &p,
@@ -1013,6 +1015,17 @@ impl ClipForgeApp {
         }
     }
 
+    /// Path of the source behind the first real segment of the whole-timeline
+    /// export; the default output name is derived from it.
+    fn timeline_first_source(&self) -> Option<PathBuf> {
+        let (start, end) = ExportRange::Timeline.resolve(&self.project).ok()?;
+        let pieces = timeline_pieces(&self.project, start, end).ok()?;
+        let segment = only_segments(&pieces).into_iter().next()?;
+        self.project
+            .source(segment.source_id)
+            .map(|source| source.path().clone())
+    }
+
     fn refresh_export_plan(&mut self) {
         self.export_plan = None;
         self.export_precise_plan = None;
@@ -1137,8 +1150,8 @@ impl ClipForgeApp {
         }
     }
 
-    /// Opens the export dialog. The range follows the selection when there is
-    /// one, otherwise the whole timeline.
+    /// Opens the export dialog for the whole timeline. Nothing on the timeline
+    /// needs to be selected first; a selection only narrows the range later.
     fn open_export(&mut self) {
         if self.project.duration() <= cf_core::Time::ZERO {
             self.notify(StatusMessage::EditFailed(
@@ -1147,15 +1160,16 @@ impl ClipForgeApp {
             return;
         }
 
-        // Default to the whole timeline: that is the case users expect when
-        // they hit Export, and it is also the one where compatibility checks
-        // matter. A selection narrows it afterwards via the range control.
+        // Default to the whole timeline: that is the case users expect when they
+        // hit Export, and it is also the one where compatibility checks matter.
         self.export_range = ExportRange::Timeline;
         if self.export_output.is_none() {
-            if let Some(entry) = self.selected_clip.and_then(|id| self.project.clip(id)) {
-                if let Some(source) = self.project.source(entry.clip.source_id) {
-                    self.set_export_output(default_export_path(&source.info.path));
-                }
+            if let Some(path) = self
+                .timeline_first_source()
+                .map(|source| default_export_path(&source))
+            {
+                self.export_output_text = path.display().to_string();
+                self.export_output = Some(path);
             }
         }
         self.export_error = None;

@@ -803,13 +803,18 @@ fn run_precise_smart_inner(
                 }
             }
         } else {
-            build_copy_piece_command(
-                install,
-                &source_path,
-                piece.source_in,
-                duration,
-                &piece_path,
-            )
+            // Frame-exact: a packet count keeps the piece's span identical to
+            // what the plan promised. `-t` rounds to the container and made
+            // every join lose or repeat a few frames.
+            let frames = match smart.source(piece.source_id) {
+                Some(info) => {
+                    let rate = info.frame_rate;
+                    let frame = rate.frame_duration().micros().max(1);
+                    (duration.micros() + frame / 2) / frame
+                }
+                None => 0,
+            };
+            build_copy_piece_command(install, &source_path, piece.source_in, frames, &piece_path)
         };
 
         pieces.push(VideoPiece {
@@ -832,11 +837,15 @@ fn run_precise_smart_inner(
 }
 
 /// Stream-copy command for one smart-cut span.
+///
+/// Cuts by packet count rather than by `-t`: a duration is rounded by the
+/// container, and the concat join then lays the next piece down at the
+/// declared length, leaving a hole or a repeat whenever the two disagree.
 fn build_copy_piece_command(
     install: &FfmpegInstall,
     source: &Path,
     from: Time,
-    duration: Time,
+    frames: i64,
     out: &Path,
 ) -> Command {
     let mut cmd = hidden_command(&install.ffmpeg);
@@ -844,8 +853,8 @@ fn build_copy_piece_command(
         .arg(format!("{:.6}", from.as_secs_f64()))
         .arg("-i")
         .arg(source)
-        .args(["-t"])
-        .arg(format!("{:.6}", duration.as_secs_f64()))
+        .args(["-frames:v"])
+        .arg(frames.to_string())
         .args([
             "-map",
             "0:v:0",

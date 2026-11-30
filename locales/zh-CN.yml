@@ -164,7 +164,7 @@ export:
   drift_in: 入点
   drift_out: 出点
   cannot_export: 无法导出
-  no_selection: 请先选择一个要导出的片段
+  no_selection: 暂未生成导出计划
   start: 开始导出
   close: 关闭
   hide: 隐藏
