@@ -5,22 +5,23 @@ use egui::{load::SizedTexture, Image, RichText, TextureHandle, Ui};
 
 pub fn brand(ui: &mut Ui, p: &Palette, mark: Option<&TextureHandle>, title: &str, tagline: &str) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
         if let Some(tex) = mark {
-            // 36 px reads clearly at the toolbar height; 28 was too small to
-            // make out the film plate and the cut beam.
-            let size = egui::vec2(36.0, 36.0);
-            ui.add(Image::from_texture(SizedTexture::new(tex.id(), size)));
+            let size = egui::vec2(32.0, 32.0);
+            ui.add(
+                Image::from_texture(SizedTexture::new(tex.id(), size))
+                    .corner_radius(egui::CornerRadius::same(7)),
+            );
         }
-        ui.add_space(2.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.label(
                 RichText::new(title)
-                    .size(17.0)
+                    .size(15.5)
                     .strong()
                     .color(p.text_primary),
             );
-            ui.label(RichText::new(tagline).size(11.5).color(p.text_muted));
+            ui.label(RichText::new(tagline).size(11.0).color(p.text_muted));
         });
     });
 }

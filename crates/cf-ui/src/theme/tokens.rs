@@ -15,10 +15,10 @@ impl Metrics {
     pub const RADIUS_SM: u8 = 7;
     pub const RADIUS_XS: u8 = 4;
 
-    pub const TOOLBAR_HEIGHT: f32 = 54.0;
-    pub const STATUS_HEIGHT: f32 = 26.0;
-    pub const TIMELINE_DEFAULT_HEIGHT: f32 = 232.0;
-    pub const TRANSPORT_HEIGHT: f32 = 32.0;
+    pub const TOOLBAR_HEIGHT: f32 = 56.0;
+    pub const STATUS_HEIGHT: f32 = 28.0;
+    pub const TIMELINE_DEFAULT_HEIGHT: f32 = 236.0;
+    pub const TRANSPORT_HEIGHT: f32 = 40.0;
     pub const GAP: f32 = 10.0;
     pub const CONTROL_HEIGHT: f32 = 30.0;
 
@@ -107,10 +107,10 @@ impl Palette {
         bg_elevated: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         bg_sunken: Color32::from_rgb(0xE4, 0xE8, 0xEF),
         bg_hover: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        bg_stage: Color32::from_rgb(0xDF, 0xE5, 0xEE),
-        // 232,232,232: neutral, so the empty state reads as "no video yet"
-        // rather than a hole in the panel.
-        bg_stage_inset: Color32::from_rgb(0xE8, 0xE8, 0xE8),
+        bg_stage: Color32::from_rgb(0xE4, 0xE9, 0xF2),
+        // Subtle elevated light card inside the stage so the empty state feels
+        // inviting rather than a flat grey hole.
+        bg_stage_inset: Color32::from_rgb(0xEE, 0xF2, 0xF8),
         track_bg: Color32::from_rgb(0xE9, 0xED, 0xF4),
         text_primary: Color32::from_rgb(0x16, 0x1B, 0x22),
         text_secondary: Color32::from_rgb(0x57, 0x60, 0x6C),
@@ -152,8 +152,8 @@ impl Palette {
         bg_elevated: Color32::from_rgb(0x1A, 0x1F, 0x29),
         bg_sunken: Color32::from_rgb(0x07, 0x09, 0x0D),
         bg_hover: Color32::from_rgb(0x22, 0x2A, 0x36),
-        bg_stage: Color32::from_rgb(0x05, 0x07, 0x0A),
-        bg_stage_inset: Color32::from_rgb(0x00, 0x00, 0x00),
+        bg_stage: Color32::from_rgb(0x08, 0x0B, 0x10),
+        bg_stage_inset: Color32::from_rgb(0x0D, 0x11, 0x19),
         track_bg: Color32::from_rgb(0x0F, 0x14, 0x1C),
         text_primary: Color32::from_rgb(0xE8, 0xED, 0xF5),
         text_secondary: Color32::from_rgb(0xA3, 0xAD, 0xBC),

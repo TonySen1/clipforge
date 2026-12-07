@@ -7,12 +7,13 @@
 //! Everything is `include_bytes!`, so the binaries ship inside the executable
 //! and a packaged build needs no asset directory.
 
-use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
+use egui::{Color32, ColorImage, Context, Painter, Rect, TextureHandle, TextureOptions};
 
 /// One icon in the set.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Split,
+    Merge,
     Razor,
     Scissors,
     Trash,
@@ -24,6 +25,10 @@ pub enum Icon {
     Speed,
     Volume,
     VolumeMuted,
+    Play,
+    Pause,
+    PrevFrame,
+    NextFrame,
     Github,
     Capture,
     Import,
@@ -36,8 +41,9 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 26] = [
         Self::Split,
+        Self::Merge,
         Self::Razor,
         Self::Scissors,
         Self::Trash,
@@ -49,6 +55,10 @@ impl Icon {
         Self::Speed,
         Self::Volume,
         Self::VolumeMuted,
+        Self::Play,
+        Self::Pause,
+        Self::PrevFrame,
+        Self::NextFrame,
         Self::Github,
         Self::Capture,
         Self::Import,
@@ -63,6 +73,7 @@ impl Icon {
     fn stem(self) -> &'static str {
         match self {
             Self::Split => "split",
+            Self::Merge => "merge",
             Self::Razor => "razor",
             Self::Scissors => "scissors",
             Self::Trash => "trash",
@@ -74,6 +85,10 @@ impl Icon {
             Self::Speed => "speed",
             Self::Volume => "volume",
             Self::VolumeMuted => "volume-muted",
+            Self::Play => "play",
+            Self::Pause => "pause",
+            Self::PrevFrame => "prev-frame",
+            Self::NextFrame => "next-frame",
             Self::Github => "github",
             Self::Capture => "capture",
             Self::Import => "import",
@@ -86,46 +101,38 @@ impl Icon {
         }
     }
 
-    /// 32 px PNG source. Icons are drawn at roughly their native size, so
-    /// rasterising larger only added downscale blur; 32 keeps strokes crisp at
-    /// the 20-24 px slots the UI actually uses.
+    /// 64 px PNG sources across the entire icon set keep 1.8 px strokes crisp
+    /// on both 1x and HiDPI displays without stair-stepping.
     fn bytes(self) -> &'static [u8] {
         match self {
-            Self::Split => include_bytes!("../../../assets/icons/ui-png/split-32.png"),
-            Self::Razor => include_bytes!("../../../assets/icons/ui-png/razor-32.png"),
-            Self::Scissors => {
-                include_bytes!("../../../assets/icons/ui-png/scissors-32.png")
-            }
-            Self::Trash => include_bytes!("../../../assets/icons/ui-png/trash-32.png"),
-            Self::Undo => include_bytes!("../../../assets/icons/ui-png/undo-32.png"),
-            Self::Redo => include_bytes!("../../../assets/icons/ui-png/redo-32.png"),
-            Self::Select => include_bytes!("../../../assets/icons/ui-png/select-32.png"),
-            Self::Crop => include_bytes!("../../../assets/icons/ui-png/crop-32.png"),
-            Self::Magnet => include_bytes!("../../../assets/icons/ui-png/magnet-32.png"),
-            Self::Speed => include_bytes!("../../../assets/icons/ui-png/speed-32.png"),
-            Self::Volume => include_bytes!("../../../assets/icons/ui-png/volume-32.png"),
+            Self::Split => include_bytes!("../../../assets/icons/ui-png/split-64.png"),
+            Self::Merge => include_bytes!("../../../assets/icons/ui-png/merge-64.png"),
+            Self::Razor => include_bytes!("../../../assets/icons/ui-png/razor-64.png"),
+            Self::Scissors => include_bytes!("../../../assets/icons/ui-png/scissors-64.png"),
+            Self::Trash => include_bytes!("../../../assets/icons/ui-png/trash-64.png"),
+            Self::Undo => include_bytes!("../../../assets/icons/ui-png/undo-64.png"),
+            Self::Redo => include_bytes!("../../../assets/icons/ui-png/redo-64.png"),
+            Self::Select => include_bytes!("../../../assets/icons/ui-png/select-64.png"),
+            Self::Crop => include_bytes!("../../../assets/icons/ui-png/crop-64.png"),
+            Self::Magnet => include_bytes!("../../../assets/icons/ui-png/magnet-64.png"),
+            Self::Speed => include_bytes!("../../../assets/icons/ui-png/speed-64.png"),
+            Self::Volume => include_bytes!("../../../assets/icons/ui-png/volume-64.png"),
             Self::VolumeMuted => {
-                include_bytes!("../../../assets/icons/ui-png/volume-muted-32.png")
+                include_bytes!("../../../assets/icons/ui-png/volume-muted-64.png")
             }
-            // Brand mark: drawn at 20 px, so rasterise the 64 px source. The
-            // 32 px one visibly stair-steps at this size.
+            Self::Play => include_bytes!("../../../assets/icons/ui-png/play-64.png"),
+            Self::Pause => include_bytes!("../../../assets/icons/ui-png/pause-64.png"),
+            Self::PrevFrame => include_bytes!("../../../assets/icons/ui-png/prev-frame-64.png"),
+            Self::NextFrame => include_bytes!("../../../assets/icons/ui-png/next-frame-64.png"),
             Self::Github => include_bytes!("../../../assets/icons/ui-png/github-64.png"),
-            Self::Capture => include_bytes!("../../../assets/icons/ui-png/capture-32.png"),
-            // The iconfont set has fine detail (gear teeth, monitor bezel), so
-            // it is rasterised at 64 and downscaled at draw time.
+            Self::Capture => include_bytes!("../../../assets/icons/ui-png/capture-64.png"),
             Self::Import => include_bytes!("../../../assets/icons/ui-png/import-64.png"),
             Self::Export => include_bytes!("../../../assets/icons/ui-png/export-64.png"),
             Self::Settings => include_bytes!("../../../assets/icons/ui-png/settings-64.png"),
             Self::Info => include_bytes!("../../../assets/icons/ui-png/info-64.png"),
-            Self::ThemeLight => {
-                include_bytes!("../../../assets/icons/ui-png/theme-light-64.png")
-            }
-            Self::ThemeDark => {
-                include_bytes!("../../../assets/icons/ui-png/theme-dark-64.png")
-            }
-            Self::ThemeAuto => {
-                include_bytes!("../../../assets/icons/ui-png/theme-auto-64.png")
-            }
+            Self::ThemeLight => include_bytes!("../../../assets/icons/ui-png/theme-light-64.png"),
+            Self::ThemeDark => include_bytes!("../../../assets/icons/ui-png/theme-dark-64.png"),
+            Self::ThemeAuto => include_bytes!("../../../assets/icons/ui-png/theme-auto-64.png"),
         }
     }
 }
@@ -163,20 +170,33 @@ fn load(ctx: &Context, icon: Icon) -> Option<TextureHandle> {
     ))
 }
 
+/// Draws an icon tinted to `color`, centered inside `container` at `side` × `side`.
+pub fn paint_centered(
+    painter: &Painter,
+    icons: &IconSet,
+    icon: Icon,
+    container: Rect,
+    side: f32,
+    color: Color32,
+) -> bool {
+    let Some(texture) = icons.get(icon) else {
+        return false;
+    };
+    let image_rect = Rect::from_center_size(container.center(), egui::vec2(side, side));
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    mesh.add_rect_with_uv(image_rect, uv, color);
+    painter.add(egui::Shape::mesh(mesh));
+    true
+}
+
 /// Draws an icon tinted to `color`, centered in a `size` × `size` box.
 ///
 /// Returns `false` when the texture failed to load, so callers can fall back to
 /// a text label instead of leaving a hole.
 pub fn draw(ui: &mut egui::Ui, icons: &IconSet, icon: Icon, size: f32, color: Color32) -> bool {
-    let Some(texture) = icons.get(icon) else {
-        return false;
-    };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let mut mesh = egui::Mesh::with_texture(texture.id());
-    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-    mesh.add_rect_with_uv(rect, uv, color);
-    ui.painter().add(egui::Shape::mesh(mesh));
-    true
+    paint_centered(ui.painter(), icons, icon, rect, size, color)
 }
 
 #[cfg(test)]

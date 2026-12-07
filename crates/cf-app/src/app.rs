@@ -319,7 +319,8 @@ impl ClipForgeApp {
 
     fn toolbar(&mut self, ctx: &Context, ui: &mut Ui) {
         let p = self.palette;
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             widgets::brand::brand(
                 ui,
                 &p,
@@ -328,16 +329,21 @@ impl ClipForgeApp {
                 &tr("app.tagline"),
             );
 
-            ui.add_space(18.0);
-            // Import and export are icons now: the labels repeated what the
-            // icons say, and the toolbar reads calmer without them.
-            if widgets::controls::icon_button(
+            ui.add_space(6.0);
+            widgets::controls::toolbar_divider(ui, &p, 26.0);
+            ui.add_space(4.0);
+
+            let can_export = self.duration() > cf_core::Time::ZERO && self.export_running.is_none();
+            let import_is_primary = !can_export;
+
+            if widgets::controls::action_button(
                 ui,
                 &p,
                 &self.icons,
                 cf_ui::icons::Icon::Import,
                 &tr("toolbar.import"),
-                false,
+                &tr("toolbar.import"),
+                import_is_primary,
                 true,
             )
             .clicked()
@@ -345,16 +351,14 @@ impl ClipForgeApp {
                 self.pick_file();
             }
 
-            // Export covers the whole timeline by default, so a selection is
-            // not a prerequisite: any video clip on the timeline is enough.
-            let can_export = self.duration() > cf_core::Time::ZERO && self.export_running.is_none();
-            if widgets::controls::icon_button(
+            if widgets::controls::action_button(
                 ui,
                 &p,
                 &self.icons,
                 cf_ui::icons::Icon::Export,
                 &tr("toolbar.export"),
-                false,
+                &tr("toolbar.export"),
+                can_export,
                 can_export,
             )
             .clicked()
@@ -363,6 +367,7 @@ impl ClipForgeApp {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if widgets::controls::icon_button(
                     ui,
                     &p,
@@ -390,11 +395,6 @@ impl ClipForgeApp {
                     self.settings_open = true;
                 }
 
-                // Theme lives beside the settings button: it is a display
-                // setting used often enough that opening a dialog for it is
-                // friction. One button showing the current mode, clicking
-                // cycles it, so the toolbar does not carry three icons.
-                ui.add_space(8.0);
                 let next_theme = self.prefs.theme.next();
                 let icon = match self.prefs.theme {
                     cf_core::ThemeMode::Light => cf_ui::icons::Icon::ThemeLight,
@@ -411,29 +411,39 @@ impl ClipForgeApp {
                     .clicked()
                 {
                     self.prefs.theme = next_theme;
-                    // Re-applies the palette and persists; the toolbar redraws
-                    // in the new theme on the same frame.
                     self.apply_preferences(ctx, None);
                 }
 
-                // Preview quality belongs with the other view settings on the
-                // right side, not wedged against the import/export actions.
-                ui.add_space(14.0);
-                for quality in cf_core::PreviewQuality::ALL.into_iter().rev() {
-                    let selected = self.prefs.preview_quality == quality;
-                    if quality_chip(ui, &p, selected, quality.label()).clicked() && !selected {
-                        self.prefs.preview_quality = quality;
-                        self.persist_prefs();
-                        self.change_preview_quality();
-                    }
-                }
-                ui.add_space(2.0);
+                widgets::controls::toolbar_divider(ui, &p, 24.0);
+
+                // Unified segmented control for preview resolution scaling.
+                Frame::new()
+                    .fill(p.bg_sunken)
+                    .stroke(Stroke::new(1.0, p.divider))
+                    .corner_radius(Metrics::RADIUS_SM_C)
+                    .inner_margin(Margin::symmetric(3, 2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for quality in cf_core::PreviewQuality::ALL.into_iter().rev() {
+                                let selected = self.prefs.preview_quality == quality;
+                                if quality_chip(ui, &p, selected, quality.label()).clicked()
+                                    && !selected
+                                {
+                                    self.prefs.preview_quality = quality;
+                                    self.persist_prefs();
+                                    self.change_preview_quality();
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(tr("quality.label"))
-                        .size(11.0)
+                        .size(11.5)
                         .color(p.text_muted),
                 );
-                ui.add_space(8.0);
             });
         });
     }
@@ -519,28 +529,41 @@ impl ClipForgeApp {
         let has_clips = self.project.duration() > cf_core::Time::ZERO;
         let duration = self.duration();
 
+        let mut pick_requested = false;
         ui.allocate_ui(egui::vec2(ui.available_width(), preview_h), |ui| {
             match (&self.frame_texture, has_clips) {
-                // No timecode overlay on the picture: the transport row directly
-                // below already shows position/duration, and a chip over the
-                // frame is just another thing covering the video.
                 (Some(texture), _) => {
-                    widgets::preview::preview_frame(ui, &p, texture, self.frame_aspect)
+                    widgets::preview::preview_frame(ui, &p, texture, self.frame_aspect);
                 }
-                _ if has_clips && self.awaiting.is_some() => widgets::preview::preview_empty(
-                    ui,
-                    &p,
-                    &tr("preview.loading"),
-                    &tr("preview.loading_hint"),
-                ),
-                _ => widgets::preview::preview_empty(
-                    ui,
-                    &p,
-                    &tr("preview.empty"),
-                    &tr("preview.hint"),
-                ),
+                _ if has_clips && self.awaiting.is_some() => {
+                    widgets::preview::preview_empty(
+                        ui,
+                        &p,
+                        &tr("preview.loading"),
+                        &tr("preview.loading_hint"),
+                        Some(&self.icons),
+                        false,
+                    );
+                }
+                _ => {
+                    if widgets::preview::preview_empty(
+                        ui,
+                        &p,
+                        &tr("preview.empty"),
+                        &tr("preview.hint"),
+                        Some(&self.icons),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        pick_requested = true;
+                    }
+                }
             }
         });
+        if pick_requested {
+            self.pick_file();
+        }
 
         ui.add_space(4.0);
         let enabled = has_clips;
@@ -2512,44 +2535,47 @@ impl EditOutcome {
     }
 }
 
-/// Compact segmented-control chip used for the preview quality selector.
+/// Compact segmented-control item inside the preview quality track.
 fn quality_chip(
     ui: &mut egui::Ui,
     p: &cf_ui::theme::Palette,
     selected: bool,
     label: &str,
 ) -> egui::Response {
-    use egui::{Color32, Stroke};
-    let fill = if selected {
-        p.accent_soft
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(34.0, 22.0), egui::Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if selected {
+        ui.painter().rect(
+            rect,
+            Metrics::RADIUS_XS_C,
+            p.accent_soft,
+            Stroke::new(1.0, p.accent.gamma_multiply(0.7)),
+            egui::StrokeKind::Inside,
+        );
+    } else if hovered {
+        ui.painter()
+            .rect_filled(rect, Metrics::RADIUS_XS_C, p.bg_hover);
+    }
+
+    let color = if selected {
+        p.accent
+    } else if hovered {
+        p.text_primary
     } else {
-        Color32::TRANSPARENT
+        p.text_secondary
     };
-    let border = if selected { p.accent } else { p.border };
-    let text = if selected { p.accent } else { p.text_secondary };
-
-    ui.scope(|ui| {
-        let w = &mut ui.style_mut().visuals.widgets;
-        w.inactive.weak_bg_fill = fill;
-        w.inactive.bg_fill = fill;
-        w.inactive.bg_stroke = Stroke::new(1.0, border);
-        w.inactive.fg_stroke = Stroke::new(1.0, text);
-        w.hovered.weak_bg_fill = if selected { fill } else { p.bg_hover };
-        w.hovered.bg_fill = if selected { fill } else { p.bg_hover };
-        w.hovered.bg_stroke = Stroke::new(1.0, border);
-        w.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
-        w.active.weak_bg_fill = p.accent_soft;
-        w.active.bg_fill = p.accent_soft;
-        w.active.bg_stroke = Stroke::new(1.0, p.accent);
-        w.active.fg_stroke = Stroke::new(1.5, p.accent);
-
-        ui.add(
-            egui::Button::new(egui::RichText::new(label).size(11.0).color(text))
-                .frame(true)
-                .min_size(egui::vec2(30.0, 24.0)),
-        )
-    })
-    .inner
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::monospace(11.5),
+        color,
+    );
+    response
 }
 
 /// Source path used to derive a default output name for a segment list.
@@ -2613,7 +2639,7 @@ fn load_brand_textures(
         load_png(
             ctx,
             "clipforge_mark",
-            include_bytes!("../../../assets/icons/mark-neutral-64.png"),
+            include_bytes!("../../../assets/icons/icon-64.png"),
         ),
     )
 }

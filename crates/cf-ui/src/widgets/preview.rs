@@ -4,56 +4,125 @@
 //! The frame is letterboxed inside the stage rect so switching between sources
 //! of different aspect ratios never shifts the surrounding chrome.
 
+use crate::icons::{paint_centered, Icon, IconSet};
 use crate::theme::{Metrics, Palette};
 use egui::{
-    pos2, vec2, Align2, Color32, FontId, Rect, Response, Sense, Shape, Stroke, StrokeKind,
-    TextureHandle, Ui,
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, TextureHandle, Ui,
 };
 
 /// Draws the empty state: no source selected, or nothing decoded yet.
-pub fn preview_empty(ui: &mut Ui, p: &Palette, empty_title: &str, empty_hint: &str) -> Response {
+///
+/// When `clickable` is true, hovering highlights the centered invitation card
+/// and clicking returns `response.clicked() == true` so the caller can open
+/// the file picker directly from the empty stage.
+pub fn preview_empty(
+    ui: &mut Ui,
+    p: &Palette,
+    empty_title: &str,
+    empty_hint: &str,
+    icons: Option<&IconSet>,
+    clickable: bool,
+) -> Response {
     let rect = ui.available_rect_before_wrap();
-    let response = ui.allocate_rect(rect, Sense::hover());
+    let stage_response = ui.allocate_rect(rect, Sense::hover());
     let painter = ui.painter();
 
+    // Clean, restrained cinema viewport backdrop (single outer frame, no double
+    // black-box nesting).
     painter.rect(
         rect,
         Metrics::RADIUS_LG_C,
         p.bg_stage,
-        Stroke::new(1.0, p.border),
+        Stroke::new(1.0, p.divider),
         StrokeKind::Inside,
     );
 
-    let stage = fit_16_9(rect);
+    // Subtle centered drop/import invitation card sized proportionally to the
+    // available stage.
+    let card_w = (rect.width() - 48.0).clamp(260.0, 440.0);
+    let card_h = (rect.height() - 40.0).clamp(150.0, 236.0);
+    let card = Rect::from_center_size(rect.center(), vec2(card_w, card_h));
+
+    let sense = if clickable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let card_response = ui.interact(card, ui.scope_id().with("preview_empty_card"), sense);
+    let hovered = clickable && card_response.hovered();
+
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let card_fill = if hovered {
+        p.bg_panel
+    } else {
+        p.bg_stage_inset
+    };
+    let card_border = if hovered {
+        Stroke::new(1.5, p.accent.gamma_multiply(0.75))
+    } else {
+        Stroke::new(1.0, p.border)
+    };
     painter.rect(
-        stage,
-        Metrics::RADIUS_MD_C,
-        p.bg_stage_inset,
-        Stroke::new(1.0, p.border_strong.gamma_multiply(0.6)),
+        card,
+        CornerRadius::same(16),
+        card_fill,
+        card_border,
         StrokeKind::Inside,
     );
 
-    // The well is black in dark mode and light grey in light mode, so the
-    // empty state uses the `on_stage_*` pair, which flips with it.
-    let icon_center = pos2(stage.center().x, stage.center().y - 18.0);
-    draw_empty_badge(painter, p, icon_center, 62.0);
+    // Optical center: soft circular emblem -> title -> hint -> format chips.
+    let icon_center = pos2(card.center().x, card.center().y - 38.0);
+    draw_empty_badge(painter, p, icons, icon_center, 56.0, hovered, clickable);
 
     painter.text(
-        pos2(stage.center().x, stage.center().y + 44.0),
+        pos2(card.center().x, card.center().y + 14.0),
         Align2::CENTER_CENTER,
         empty_title,
-        FontId::proportional(15.0),
-        p.on_stage_primary,
+        FontId::proportional(15.5),
+        p.text_primary,
     );
     painter.text(
-        pos2(stage.center().x, stage.center().y + 68.0),
+        pos2(card.center().x, card.center().y + 39.0),
         Align2::CENTER_CENTER,
         empty_hint,
         FontId::proportional(12.0),
-        p.on_stage_muted,
+        p.text_secondary,
     );
 
-    response
+    if clickable && card.height() >= 200.0 {
+        let formats = "MP4  ·  MKV  ·  MOV  ·  WebM";
+        let galley =
+            painter.layout_no_wrap(formats.to_owned(), FontId::monospace(10.5), p.text_muted);
+        let pill = Rect::from_center_size(
+            pos2(card.center().x, card.center().y + 74.0),
+            vec2(galley.size().x + 22.0, 22.0),
+        );
+        painter.rect(
+            pill,
+            CornerRadius::same(6),
+            p.bg_sunken,
+            Stroke::new(1.0, p.divider),
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(
+                pill.center().x - galley.size().x * 0.5,
+                pill.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            p.text_muted,
+        );
+    }
+
+    if clickable {
+        card_response
+    } else {
+        stage_response
+    }
 }
 
 /// Draws a decoded frame, letterboxed to preserve its aspect ratio.
@@ -74,17 +143,14 @@ pub fn preview_frame(
         rect,
         Metrics::RADIUS_LG_C,
         p.bg_stage,
-        Stroke::new(1.0, p.border),
+        Stroke::new(1.0, p.divider),
         StrokeKind::Inside,
     );
 
     let stage = fit_16_9(rect);
     let image = fit_aspect(stage, frame_aspect);
 
-    // Pillarbox bars are the stage itself: filling the 16:9 stage first put a
-    // rectangle of `bg_stage_inset` behind portrait footage, which read as a
-    // black box in dark mode and a cream box in light mode.
-    painter.add(egui::Shape::image(
+    painter.add(Shape::image(
         texture.id(),
         image,
         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
@@ -96,7 +162,7 @@ pub fn preview_frame(
 
 /// A centered 16:9 box inside `outer`, used for the stage in both states.
 fn fit_16_9(outer: Rect) -> Rect {
-    let avail = outer.shrink(18.0);
+    let avail = outer.shrink(14.0);
     let (mut w, mut h) = (avail.width(), avail.width() * 9.0 / 16.0);
     if h > avail.height() {
         h = avail.height();
@@ -119,22 +185,43 @@ fn fit_aspect(outer: Rect, aspect: f32) -> Rect {
     Rect::from_center_size(outer.center(), vec2(w, h))
 }
 
-fn draw_empty_badge(painter: &egui::Painter, p: &Palette, center: egui::Pos2, size: f32) {
-    painter.circle_filled(center, size * 0.5, p.accent_soft);
-    painter.circle_stroke(
-        center,
-        size * 0.5,
-        Stroke::new(1.0, p.accent.gamma_multiply(0.45)),
-    );
+fn draw_empty_badge(
+    painter: &egui::Painter,
+    p: &Palette,
+    icons: Option<&IconSet>,
+    center: egui::Pos2,
+    size: f32,
+    hovered: bool,
+    clickable: bool,
+) {
+    let fill = if hovered {
+        p.accent.gamma_multiply(0.24)
+    } else {
+        p.accent_soft
+    };
+    let ring = if hovered {
+        p.accent.gamma_multiply(0.85)
+    } else {
+        p.accent.gamma_multiply(0.45)
+    };
+    painter.circle_filled(center, size * 0.5, fill);
+    painter.circle_stroke(center, size * 0.5, Stroke::new(1.2, ring));
 
-    // Play triangle, optically centered.
-    let r = size * 0.17;
-    let tri = vec![
-        pos2(center.x - r * 0.72, center.y - r),
-        pos2(center.x - r * 0.72, center.y + r),
-        pos2(center.x + r, center.y),
-    ];
-    painter.add(Shape::convex_polygon(tri, p.accent, Stroke::NONE));
+    let badge_rect = Rect::from_center_size(center, vec2(size, size));
+    let icon = if clickable { Icon::Import } else { Icon::Play };
+    let drawn = icons
+        .map(|set| paint_centered(painter, set, icon, badge_rect, 24.0, p.accent))
+        .unwrap_or(false);
+
+    if !drawn {
+        let r = size * 0.17;
+        let tri = vec![
+            pos2(center.x - r * 0.72, center.y - r),
+            pos2(center.x - r * 0.72, center.y + r),
+            pos2(center.x + r, center.y),
+        ];
+        painter.add(Shape::convex_polygon(tri, p.accent, Stroke::NONE));
+    }
 }
 
 #[cfg(test)]

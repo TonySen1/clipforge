@@ -158,6 +158,7 @@ pub fn timeline(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>) -> (Vec<Tim
 
 fn header(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>, actions: &mut Vec<TimelineAction>) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(
             egui::RichText::new(input.title)
                 .size(13.0)
@@ -165,128 +166,172 @@ fn header(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>, actions: &mut Vec
                 .color(p.text_primary),
         );
 
-        // Edit controls sit with the timeline because they act on it; undo and
-        // redo join them so all clip operations are in one place.
-        ui.add_space(6.0);
-        ui.separator();
+        crate::widgets::controls::toolbar_divider(ui, p, 22.0);
 
-        if edit_button(
-            ui,
-            p,
-            input.icons,
-            crate::icons::Icon::Undo,
-            &crate::i18n::tr("toolbar.undo"),
-            input.edit.can_undo,
-        )
-        .clicked()
-        {
-            actions.push(TimelineAction::Undo);
-        }
-        if edit_button(
-            ui,
-            p,
-            input.icons,
-            crate::icons::Icon::Redo,
-            &crate::i18n::tr("toolbar.redo"),
-            input.edit.can_redo,
-        )
-        .clicked()
-        {
-            actions.push(TimelineAction::Redo);
-        }
+        // History tool group (Undo / Redo)
+        tool_group_frame(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if edit_button(
+                    ui,
+                    p,
+                    input.icons,
+                    crate::icons::Icon::Undo,
+                    &crate::i18n::tr("toolbar.undo"),
+                    input.edit.can_undo,
+                )
+                .clicked()
+                {
+                    actions.push(TimelineAction::Undo);
+                }
+                if edit_button(
+                    ui,
+                    p,
+                    input.icons,
+                    crate::icons::Icon::Redo,
+                    &crate::i18n::tr("toolbar.redo"),
+                    input.edit.can_redo,
+                )
+                .clicked()
+                {
+                    actions.push(TimelineAction::Redo);
+                }
+            });
+        });
 
-        ui.separator();
-
-        if edit_button(
-            ui,
-            p,
-            input.icons,
-            crate::icons::Icon::Split,
-            &crate::i18n::tr("edit.split_hint"),
-            input.edit.has_selection,
-        )
-        .clicked()
-        {
-            actions.push(TimelineAction::Split);
-        }
-        if edit_button(
-            ui,
-            p,
-            input.icons,
-            crate::icons::Icon::Magnet,
-            &crate::i18n::tr("edit.merge_hint"),
-            input.edit.has_selection,
-        )
-        .clicked()
-        {
-            actions.push(TimelineAction::Merge);
-        }
-        if edit_button(
-            ui,
-            p,
-            input.icons,
-            crate::icons::Icon::Trash,
-            &crate::i18n::tr("toolbar.delete"),
-            input.edit.has_selection,
-        )
-        .clicked()
-        {
-            actions.push(TimelineAction::Delete);
-        }
-
-        ui.separator();
+        // Clip edit tool group (Split / Merge / Delete)
+        tool_group_frame(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if edit_button(
+                    ui,
+                    p,
+                    input.icons,
+                    crate::icons::Icon::Split,
+                    &crate::i18n::tr("edit.split_hint"),
+                    input.edit.has_selection,
+                )
+                .clicked()
+                {
+                    actions.push(TimelineAction::Split);
+                }
+                if edit_button(
+                    ui,
+                    p,
+                    input.icons,
+                    crate::icons::Icon::Merge,
+                    &crate::i18n::tr("edit.merge_hint"),
+                    input.edit.has_selection,
+                )
+                .clicked()
+                {
+                    actions.push(TimelineAction::Merge);
+                }
+                if edit_button(
+                    ui,
+                    p,
+                    input.icons,
+                    crate::icons::Icon::Trash,
+                    &crate::i18n::tr("toolbar.delete"),
+                    input.edit.has_selection,
+                )
+                .clicked()
+                {
+                    actions.push(TimelineAction::Delete);
+                }
+            });
+        });
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new(crate::i18n::tr("timeline.fit"))
-                            .size(11.0)
-                            .color(p.text_muted),
+            tool_group_frame(p).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if header_text_button(
+                        ui,
+                        p,
+                        &crate::i18n::tr("timeline.fit"),
+                        &crate::i18n::tr("timeline.fit_hint"),
+                        false,
                     )
-                    .frame(false),
-                )
-                .on_hover_text(crate::i18n::tr("timeline.fit_hint"))
-                .clicked()
-            {
-                actions.push(TimelineAction::Fit);
-            }
-
-            if ui
-                .add(
-                    egui::Button::new(egui::RichText::new("+").size(14.0).color(p.text_muted))
-                        .frame(false),
-                )
-                .on_hover_text(crate::i18n::tr("timeline.zoom_in"))
-                .clicked()
-            {
-                actions.push(TimelineAction::Zoom {
-                    anchor_x: input.view.width * 0.5,
-                    factor: 1.5,
+                    .clicked()
+                    {
+                        actions.push(TimelineAction::Fit);
+                    }
+                    if header_text_button(ui, p, "+", &crate::i18n::tr("timeline.zoom_in"), true)
+                        .clicked()
+                    {
+                        actions.push(TimelineAction::Zoom {
+                            anchor_x: input.view.width * 0.5,
+                            factor: 1.5,
+                        });
+                    }
+                    if header_text_button(ui, p, "−", &crate::i18n::tr("timeline.zoom_out"), true)
+                        .clicked()
+                    {
+                        actions.push(TimelineAction::Zoom {
+                            anchor_x: input.view.width * 0.5,
+                            factor: 1.0 / 1.5,
+                        });
+                    }
                 });
-            }
+            });
 
-            if ui
-                .add(
-                    egui::Button::new(egui::RichText::new("−").size(14.0).color(p.text_muted))
-                        .frame(false),
-                )
-                .on_hover_text(crate::i18n::tr("timeline.zoom_out"))
-                .clicked()
-            {
-                actions.push(TimelineAction::Zoom {
-                    anchor_x: input.view.width * 0.5,
-                    factor: 1.0 / 1.5,
-                });
-            }
-
+            ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(crate::i18n::tr("timeline.zoom"))
-                    .size(11.0)
+                    .size(11.5)
                     .color(p.text_muted),
             );
         });
     });
+    ui.add_space(4.0);
+}
+
+fn tool_group_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.bg_sunken)
+        .stroke(Stroke::new(1.0, p.divider))
+        .corner_radius(Metrics::RADIUS_SM_C)
+        .inner_margin(egui::Margin::symmetric(3, 2))
+}
+
+fn header_text_button(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    tooltip: &str,
+    square: bool,
+) -> Response {
+    let font = FontId::proportional(if square { 14.0 } else { 11.5 });
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), p.text_secondary);
+    let width = if square {
+        24.0
+    } else {
+        (galley.size().x + 14.0).max(36.0)
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
+    let response = response.on_hover_text(tooltip);
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if hovered || pressed {
+        let fill = if pressed { p.accent_soft } else { p.bg_hover };
+        ui.painter().rect_filled(rect, Metrics::RADIUS_XS_C, fill);
+    }
+    let color = if pressed {
+        p.accent
+    } else if hovered {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, label, font, color);
+    response
 }
 
 /// Toolbar-style icon button: icon when available, first label char otherwise.
@@ -301,20 +346,29 @@ fn edit_button(
     label: &str,
     enabled: bool,
 ) -> Response {
-    let size = vec2(30.0, 26.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let size = vec2(28.0, 22.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     let response = response.on_hover_text(label);
 
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
 
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
     if hovered || pressed {
         let fill = if pressed { p.accent_soft } else { p.bg_hover };
-        ui.painter().rect_filled(rect, Metrics::RADIUS_SM_C, fill);
+        ui.painter().rect_filled(rect, Metrics::RADIUS_XS_C, fill);
     }
 
     let color = if !enabled {
-        p.text_muted
+        p.text_muted.gamma_multiply(0.7)
     } else if pressed {
         p.accent
     } else if hovered {
@@ -323,21 +377,9 @@ fn edit_button(
         p.text_secondary
     };
 
-    let mut painted = false;
-    if let Some(icons) = icons {
-        if let Some(texture) = icons.get(icon) {
-            let side = 20.0;
-            let image_rect = Rect::from_center_size(rect.center(), vec2(side, side));
-            let mut mesh = egui::Mesh::with_texture(texture.id());
-            mesh.add_rect_with_uv(
-                image_rect,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                color,
-            );
-            ui.painter().add(egui::Shape::mesh(mesh));
-            painted = true;
-        }
-    }
+    let painted = icons
+        .map(|set| crate::icons::paint_centered(ui.painter(), set, icon, rect, 16.0, color))
+        .unwrap_or(false);
 
     if !painted {
         let glyph: String = label.chars().take(1).collect();
@@ -345,12 +387,12 @@ fn edit_button(
             rect.center(),
             Align2::CENTER_CENTER,
             glyph,
-            FontId::proportional(14.0),
+            FontId::proportional(13.0),
             color,
         );
     }
 
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    response
 }
 
 fn draw_track_heads(p: &Palette, painter: &egui::Painter, rect: Rect, body_left: f32) {
@@ -379,8 +421,9 @@ fn draw_ruler(p: &Palette, painter: &egui::Painter, ruler: Rect, view: &Timeline
             Stroke::new(1.0, p.border_strong),
         );
         if tick.major {
+            let label_x = if tick.x < 2.0 { x + 8.0 } else { x + 4.0 };
             clipped.text(
-                pos2(x + 4.0, ruler.center().y - 2.0),
+                pos2(label_x, ruler.center().y - 2.0),
                 Align2::LEFT_CENTER,
                 format_tick(tick.time, major_step),
                 FontId::monospace(10.0),
@@ -424,14 +467,26 @@ fn draw_tracks(
         }
 
         let head = Rect::from_min_max(row.min, pos2(rect.left() + TRACK_HEAD_WIDTH, row.bottom()));
+        let rail_color = match track.kind {
+            TrackKind::Video => p.accent,
+            TrackKind::Audio => p.cyan,
+        };
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(head.left() + 6.0, head.top() + 10.0),
+                pos2(head.left() + 9.0, head.bottom() - 10.0),
+            ),
+            egui::CornerRadius::same(2),
+            rail_color.gamma_multiply(0.85),
+        );
         painter.text(
-            head.center(),
+            pos2(head.center().x + 3.0, head.center().y),
             Align2::CENTER_CENTER,
             track.label(),
             FontId::monospace(11.0),
             match track.kind {
-                TrackKind::Video => p.text_secondary,
-                TrackKind::Audio => p.text_muted,
+                TrackKind::Video => p.text_primary,
+                TrackKind::Audio => p.text_secondary,
             },
         );
 
@@ -596,11 +651,13 @@ fn draw_playhead(
         [pos2(x, ruler.bottom()), pos2(x, rect.bottom() - 4.0)],
         Stroke::new(1.5, p.playhead),
     );
-    // Handle in the ruler.
+    // Shield handle in the ruler: top rectangular cap tapering to the line.
     let head = vec![
-        pos2(x - 5.0, ruler.bottom() - 11.0),
-        pos2(x + 5.0, ruler.bottom() - 11.0),
+        pos2(x - 5.5, ruler.bottom() - 13.0),
+        pos2(x + 5.5, ruler.bottom() - 13.0),
+        pos2(x + 5.5, ruler.bottom() - 6.0),
         pos2(x, ruler.bottom()),
+        pos2(x - 5.5, ruler.bottom() - 6.0),
     ];
     painter.add(egui::Shape::convex_polygon(head, p.playhead, Stroke::NONE));
 }
@@ -625,11 +682,25 @@ fn draw_empty_hint(
         (body_left + rect.right()) * 0.5,
         (rect.top() + RULER_HEIGHT + rect.bottom()) * 0.5,
     );
-    painter.text(
-        center,
-        Align2::CENTER_CENTER,
-        input.empty_hint,
-        FontId::proportional(12.5),
+    let galley = painter.layout_no_wrap(
+        input.empty_hint.to_owned(),
+        FontId::proportional(12.0),
+        p.text_muted,
+    );
+    let pill = Rect::from_center_size(center, vec2(galley.size().x + 24.0, 26.0));
+    painter.rect(
+        pill,
+        Metrics::RADIUS_SM_C,
+        p.bg_panel,
+        Stroke::new(1.0, p.border),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            pill.center().x - galley.size().x * 0.5,
+            pill.center().y - galley.size().y * 0.5,
+        ),
+        galley,
         p.text_muted,
     );
 }

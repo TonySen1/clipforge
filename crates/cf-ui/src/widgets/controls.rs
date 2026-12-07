@@ -1,7 +1,11 @@
 //! Small button helpers that keep call sites free of styling details.
 
+use crate::icons::{paint_centered, Icon, IconSet};
 use crate::theme::{Metrics, Palette};
-use egui::{Button, Color32, Response, RichText, Stroke, Ui};
+use egui::{
+    pos2, vec2, Align2, Button, Color32, FontId, Rect, Response, RichText, Sense, Stroke,
+    StrokeKind, Ui,
+};
 
 /// Filled, accent-colored button for the primary action in a view.
 pub fn primary_button(ui: &mut Ui, p: &Palette, label: impl Into<String>) -> Response {
@@ -25,7 +29,7 @@ pub fn primary_button(ui: &mut Ui, p: &Palette, label: impl Into<String>) -> Res
         ui.add(
             Button::new(RichText::new(label).color(p.text_on_accent).strong())
                 .frame(true)
-                .min_size(egui::vec2(0.0, Metrics::CONTROL_HEIGHT)),
+                .min_size(vec2(0.0, Metrics::CONTROL_HEIGHT)),
         )
     })
     .inner
@@ -53,7 +57,7 @@ pub fn subtle_button(ui: &mut Ui, p: &Palette, label: impl Into<String>) -> Resp
         ui.add(
             Button::new(RichText::new(label).color(p.text_secondary))
                 .frame(true)
-                .min_size(egui::vec2(0.0, Metrics::CONTROL_HEIGHT)),
+                .min_size(vec2(0.0, Metrics::CONTROL_HEIGHT)),
         )
     })
     .inner
@@ -78,10 +82,103 @@ pub fn ghost_button(ui: &mut Ui, p: &Palette, label: impl Into<String>) -> Respo
         ui.add(
             Button::new(RichText::new(label).color(p.text_secondary))
                 .frame(true)
-                .min_size(egui::vec2(0.0, Metrics::CONTROL_HEIGHT)),
+                .min_size(vec2(0.0, Metrics::CONTROL_HEIGHT)),
         )
     })
     .inner
+}
+
+/// Icon + label action button used for primary/secondary toolbar actions.
+#[allow(clippy::too_many_arguments)]
+pub fn action_button(
+    ui: &mut Ui,
+    p: &Palette,
+    icons: &IconSet,
+    icon: Icon,
+    label: &str,
+    tooltip: &str,
+    primary: bool,
+    enabled: bool,
+) -> Response {
+    let font = FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, p.text_primary);
+
+    let icon_side = 15.5;
+    let pad_x = 12.0;
+    let gap = 6.0;
+    let width = (pad_x * 2.0 + icon_side + gap + galley.size().x).ceil();
+    let size = vec2(width, Metrics::CONTROL_HEIGHT);
+
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let response = response.on_hover_text(tooltip);
+
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+
+    let (fill, stroke, fg) = if !enabled {
+        (
+            p.bg_sunken.gamma_multiply(0.7),
+            Stroke::new(1.0, p.divider),
+            p.text_muted,
+        )
+    } else if primary {
+        let bg = if pressed {
+            p.accent
+        } else if hovered {
+            p.accent_hover
+        } else {
+            p.accent
+        };
+        (bg, Stroke::new(1.0, bg), p.text_on_accent)
+    } else {
+        let bg = if pressed {
+            p.accent_soft
+        } else if hovered {
+            p.bg_hover
+        } else {
+            p.bg_elevated
+        };
+        let border = if pressed {
+            p.accent
+        } else if hovered {
+            p.border_strong
+        } else {
+            p.border
+        };
+        let text = if pressed { p.accent } else { p.text_primary };
+        (bg, Stroke::new(1.0, border), text)
+    };
+
+    let painter = ui.painter();
+    painter.rect(rect, Metrics::RADIUS_SM_C, fill, stroke, StrokeKind::Inside);
+
+    let icon_box = Rect::from_min_size(
+        pos2(rect.left() + pad_x, rect.center().y - icon_side * 0.5),
+        vec2(icon_side, icon_side),
+    );
+    paint_centered(painter, icons, icon, icon_box, icon_side, fg);
+
+    let text_x = icon_box.right() + gap;
+    painter.text(
+        pos2(text_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        fg,
+    );
+
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    response
 }
 
 /// Icon-only button for the toolbar.
@@ -91,18 +188,18 @@ pub fn ghost_button(ui: &mut Ui, p: &Palette, label: impl Into<String>) -> Respo
 pub fn icon_button(
     ui: &mut Ui,
     p: &Palette,
-    icons: &crate::icons::IconSet,
-    icon: crate::icons::Icon,
+    icons: &IconSet,
+    icon: Icon,
     tooltip: &str,
     selected: bool,
     enabled: bool,
 ) -> Response {
-    let size = egui::vec2(32.0, Metrics::CONTROL_HEIGHT);
+    let size = vec2(32.0, Metrics::CONTROL_HEIGHT);
     // A disabled button must not report clicks, so it only senses hover.
     let sense = if enabled {
-        egui::Sense::click()
+        Sense::click()
     } else {
-        egui::Sense::hover()
+        Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
     let response = response.on_hover_text(tooltip);
@@ -116,11 +213,17 @@ pub fn icon_button(
         } else {
             p.bg_hover
         };
-        ui.painter().rect_filled(rect, Metrics::RADIUS_SM_C, fill);
+        let border = if selected || pressed {
+            Stroke::new(1.0, p.accent.gamma_multiply(0.55))
+        } else {
+            Stroke::new(1.0, p.border)
+        };
+        ui.painter()
+            .rect(rect, Metrics::RADIUS_SM_C, fill, border, StrokeKind::Inside);
     }
 
     let color = if !enabled {
-        p.text_muted
+        p.text_muted.gamma_multiply(0.75)
     } else if selected {
         p.accent
     } else if hovered {
@@ -129,23 +232,25 @@ pub fn icon_button(
         p.text_secondary
     };
 
-    if let Some(texture) = icons.get(icon) {
-        let side = 19.0;
-        let image_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
-        let mut mesh = egui::Mesh::with_texture(texture.id());
-        mesh.add_rect_with_uv(
-            image_rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            color,
-        );
-        ui.painter().add(egui::Shape::mesh(mesh));
-    }
+    paint_centered(ui.painter(), icons, icon, rect, 17.5, color);
 
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
     response
+}
+
+/// A subtle 1 px vertical divider for grouping toolbar clusters.
+pub fn toolbar_divider(ui: &mut Ui, p: &Palette, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(9.0, height), Sense::hover());
+    ui.painter().line_segment(
+        [
+            pos2(rect.center().x, rect.top() + 2.0),
+            pos2(rect.center().x, rect.bottom() - 2.0),
+        ],
+        Stroke::new(1.0, p.border),
+    );
 }
 
 /// A small pill/chip with a muted background, used for metadata.
