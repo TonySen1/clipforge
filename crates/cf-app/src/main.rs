@@ -9,6 +9,7 @@ mod frame_cache;
 mod import;
 mod preview;
 mod update;
+mod win_dpi;
 
 use eframe::egui;
 use eframe::egui::IconData;
@@ -28,7 +29,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("ClipForge")
             .with_inner_size([1280.0, 840.0])
-            .with_min_inner_size([960.0, 620.0])
+            .with_min_inner_size(win_dpi::MIN_WINDOW_SIZE)
             .with_icon(load_icon()),
         ..Default::default()
     };

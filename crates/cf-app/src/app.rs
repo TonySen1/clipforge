@@ -115,6 +115,9 @@ pub struct ClipForgeApp {
 
     system_dark: bool,
     last_theme_check: Instant,
+    /// Last observed `pixels_per_point`, used to resync `MinInnerSize` after
+    /// monitor DPI or zoom changes.
+    last_pixels_per_point: Option<f32>,
 
     // --- P1: media ------------------------------------------------------
     importer: ImportWorker,
@@ -233,6 +236,8 @@ const AUDIO_GAP_PROBE: cf_core::Time = cf_core::Time(250_000);
 
 impl ClipForgeApp {
     pub fn new(cc: &CreationContext<'_>) -> Self {
+        crate::win_dpi::install(cc, crate::win_dpi::MIN_WINDOW_SIZE);
+
         let prefs = Preferences::load();
         i18n::set_locale(prefs.locale);
 
@@ -260,6 +265,7 @@ impl ClipForgeApp {
             muted: true,
             system_dark: theme::resolve_dark(ThemeMode::System),
             last_theme_check: Instant::now(),
+            last_pixels_per_point: None,
 
             importer: ImportWorker::spawn(cc.egui_ctx.clone()),
             engine: None,
@@ -2350,6 +2356,25 @@ impl ClipForgeApp {
         ctx.request_repaint();
     }
 
+    /// Keeps `egui-winit`'s minimum inner size aligned with the active monitor
+    /// scale factor, since `egui-winit` converts `min_inner_size` to physical
+    /// pixels once at window creation and never updates it on DPI changes.
+    fn sync_min_inner_size(&mut self, ctx: &Context) {
+        let current = ctx.pixels_per_point();
+        if !current.is_finite() || current <= 0.0 {
+            return;
+        }
+        let changed = self
+            .last_pixels_per_point
+            .is_none_or(|prev| (prev - current).abs() > 1e-3);
+        if changed {
+            self.last_pixels_per_point = Some(current);
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::Vec2::from(
+                crate::win_dpi::MIN_WINDOW_SIZE,
+            )));
+        }
+    }
+
     fn maybe_follow_system_theme(&mut self, ctx: &Context) {
         if self.prefs.theme != ThemeMode::System {
             return;
@@ -2452,6 +2477,7 @@ impl eframe::App for ClipForgeApp {
         self.poll_export();
         self.poll_update();
         self.handle_shortcuts(&ctx);
+        self.sync_min_inner_size(&ctx);
         self.maybe_follow_system_theme(&ctx);
         self.handle_dropped_files(&ctx);
 
