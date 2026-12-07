@@ -2,7 +2,7 @@
 
 拖入视频，即刻无损剪切。用 Rust + egui 写的 Windows 桌面视频剪辑工具。
 
-![ClipForge 主界面](docs/screenshots/main.png)
+![ClipForge 主界面](docs/screenshots/main-v0.1.9.png)
 
 ## 技术栈
 
