@@ -92,8 +92,10 @@ fn icons() -> Result<()> {
     }
 
     // Alternative marks, rendered alongside the app icon so the designs can be
-    // compared at real sizes.
+    // compared at real sizes. Also refresh `logo-3d-*.png` and `clipforge.png`
+    // so every embedded logo stays in sync with `logo-3d.svg`.
     for (source, prefix) in [
+        (logo_dir.join("logo-3d.svg"), "logo-3d"),
         (logo_dir.join("logo-duo.svg"), "logo-duo"),
         (logo_dir.join("app-icon.svg"), "logo-flat"),
     ] {
@@ -101,6 +103,7 @@ fn icons() -> Result<()> {
             render(&source, &out_dir.join(format!("{prefix}-{size}.png")), size)?;
         }
     }
+    render(&app_icon, &out_dir.join("clipforge.png"), 512)?;
 
     write_ico(&out_dir)?;
 
