@@ -238,25 +238,38 @@ impl ClipForgeApp {
     pub fn new(cc: &CreationContext<'_>) -> Self {
         crate::win_dpi::install(cc, crate::win_dpi::MIN_WINDOW_SIZE);
 
-        let prefs = Preferences::load();
+        let app = Self::with_context(
+            &cc.egui_ctx,
+            Preferences::load(),
+            crate::update::check_async(cc.egui_ctx.clone()),
+        );
+        app.importer.discover(app.prefs.ffmpeg_path.clone());
+        app
+    }
+
+    fn with_context(
+        ctx: &Context,
+        prefs: Preferences,
+        update_rx: std::sync::mpsc::Receiver<crate::update::UpdateEvent>,
+    ) -> Self {
         i18n::set_locale(prefs.locale);
 
-        let font = cf_ui::fonts::install(&cc.egui_ctx);
-        let palette = theme::apply(&cc.egui_ctx, prefs.theme);
+        let font = cf_ui::fonts::install(ctx);
+        let palette = theme::apply(ctx, prefs.theme);
 
-        let (logo_light, logo_dark, mark) = load_brand_textures(&cc.egui_ctx);
+        let (logo_light, logo_dark, mark) = load_brand_textures(ctx);
 
-        let app = Self {
+        Self {
             prefs,
             palette,
             font,
-            icons: cf_ui::icons::IconSet::load(&cc.egui_ctx),
+            icons: cf_ui::icons::IconSet::load(ctx),
 
             logo_light,
             logo_dark,
             mark,
             captured_paths: Vec::new(),
-            update_rx: crate::update::check_async(cc.egui_ctx.clone()),
+            update_rx,
             update_available: None,
             settings_open: false,
             about_open: false,
@@ -267,7 +280,7 @@ impl ClipForgeApp {
             last_theme_check: Instant::now(),
             last_pixels_per_point: None,
 
-            importer: ImportWorker::spawn(cc.egui_ctx.clone()),
+            importer: ImportWorker::spawn(ctx.clone()),
             engine: None,
             engine_error: None,
             project: cf_core::Project::empty(),
@@ -276,7 +289,7 @@ impl ClipForgeApp {
             timeline_view: cf_ui::widgets::timeline_view::TimelineView::default(),
             pending_imports: Vec::new(),
 
-            preview: PreviewWorker::spawn(cc.egui_ctx.clone()),
+            preview: PreviewWorker::spawn(ctx.clone()),
             frame_texture: None,
             frame_aspect: 16.0 / 9.0,
             pending_strip_frame: None,
@@ -317,10 +330,7 @@ impl ClipForgeApp {
             export_speed: EncoderSpeed::default(),
             export_compat: None,
             export_precise_plan: None,
-        };
-
-        app.importer.discover(app.prefs.ffmpeg_path.clone());
-        app
+        }
     }
 
     fn toolbar(&mut self, ctx: &Context, ui: &mut Ui) {
@@ -1897,7 +1907,7 @@ impl ClipForgeApp {
     }
 
     /// Removes an imported source and everything placed from it.
-    fn remove_source(&mut self, source_id: cf_core::SourceId) {
+    fn remove_source(&mut self, ctx: &Context, source_id: cf_core::SourceId) {
         let Some(name) = self
             .project
             .sources
@@ -1913,6 +1923,12 @@ impl ClipForgeApp {
 
         let before = self.project.clone();
         if !self.project.remove_source(source_id) {
+            return;
+        }
+
+        if self.project.is_empty() {
+            self.reset_empty_project(ctx);
+            self.notify(StatusMessage::Ready);
             return;
         }
 
@@ -1934,6 +1950,44 @@ impl ClipForgeApp {
             "{}: {name}",
             tr("media.removed")
         )));
+    }
+
+    fn reset_empty_project(&mut self, ctx: &Context) {
+        // Keep source IDs monotonic for outstanding imports and thumbnails.
+        self.selected_clip = None;
+        self.history = History::default();
+        self.drag = None;
+        self.drag_before = None;
+        self.scrubbing = false;
+        self.timeline_view = Default::default();
+        self.fit_timeline_pending = false;
+        self.follow_playhead = true;
+
+        // A fresh channel discards late playback frames and EOF events.
+        self.preview.send(PreviewRequest::Shutdown);
+        self.preview = PreviewWorker::spawn(ctx.clone());
+        self.preview_source = None;
+        self.awaiting = None;
+        self.frame_texture = None;
+        self.frame_aspect = 16.0 / 9.0;
+        self.pending_strip_frame = None;
+        self.strip_cache.clear();
+        self.strip_cache_order.clear();
+        self.playback_timeline_origin = cf_core::Time::ZERO;
+        self.playback_source_origin = cf_core::Time::ZERO;
+
+        self.export_output = None;
+        self.export_output_text.clear();
+        self.export_range = ExportRange::default();
+        self.export_mode = ExportMode::default();
+        self.export_speed = EncoderSpeed::default();
+        self.export_error = None;
+        self.export_log = None;
+        self.refresh_export_plan();
+        if self.export_running.is_none() {
+            self.export_open = false;
+            self.export_progress = RunningState::default();
+        }
     }
 
     /// Up/Down move the playhead to the start/end of the clip it is inside.
@@ -1997,7 +2051,7 @@ impl ClipForgeApp {
         }
 
         if let Some(source_id) = remove {
-            self.remove_source(source_id);
+            self.remove_source(ui.ctx(), source_id);
         }
 
         // Jump the playhead to the first clip that uses the clicked source.
@@ -2675,4 +2729,54 @@ fn load_png(ctx: &Context, name: &str, bytes: &[u8]) -> Option<TextureHandle> {
     let size = [image.width() as usize, image.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
     Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+
+    fn add_video(app: &mut ClipForgeApp, name: &str) -> cf_core::SourceId {
+        let info = cf_core::media::probe::parse(
+            std::path::Path::new(name),
+            include_bytes!("../../../tests/fixtures/ffprobe/sample_h264.json"),
+        )
+        .unwrap();
+        let id = app.project.alloc_source_id();
+        app.selected_clip = Some(app.project.add_source(cf_core::MediaSource::new(
+            id,
+            info,
+            cf_core::KeyframeIndex::new(vec![cf_core::Time::ZERO]),
+        )));
+        id
+    }
+
+    #[test]
+    fn last_removal_forgets_export_destination_and_edits() {
+        let ctx = Context::default();
+        let mut app =
+            ClipForgeApp::with_context(&ctx, Preferences::default(), std::sync::mpsc::channel().1);
+        let first = add_video(&mut app, "first.mp4");
+        app.open_export();
+        assert_eq!(app.export_output_text, "first-edited.mp4");
+        app.export_output_text = "custom.mp4".into();
+        app.commit_output_text();
+        let extra = add_video(&mut app, "extra.mp4");
+        app.remove_source(&ctx, extra);
+        assert_eq!(app.export_output_text, "custom.mp4");
+        assert!(app.history.can_undo());
+
+        app.remove_source(&ctx, first);
+        assert!(app.export_output.is_none());
+        assert!(app.export_output_text.is_empty());
+        assert!(!app.history.can_undo() && !app.history.can_redo());
+        assert!(app.selected_clip.is_none());
+        assert_eq!(app.project.playhead, cf_core::Time::ZERO);
+
+        let second = add_video(&mut app, "second.mp4");
+        assert_ne!(first, second);
+        app.open_export();
+        assert_eq!(app.export_output_text, "second-edited.mp4");
+        assert_eq!(app.export_output, Some(PathBuf::from("second-edited.mp4")));
+        eframe::App::on_exit(&mut app);
+    }
 }
