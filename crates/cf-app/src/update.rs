@@ -1,12 +1,8 @@
 //! Update check against GitHub Releases.
 //!
-//! Runs once shortly after launch on a detached thread, then never again for
-//! this session. The UI polls `try_recv` like the other workers so the check
-//! never blocks a frame.
-//!
-//! Only *checking* is automated. Finding a newer tag surfaces a quiet status
-//! bar entry that opens the release page; installing stays a manual download,
-//! which keeps the app free of write access to its own installation directory.
+//! Startup and manual checks run off the UI thread. Only an explicit click starts a download.
+
+pub mod installer;
 
 use cf_core::version::Version;
 use std::sync::mpsc::{self, Receiver};
@@ -21,14 +17,11 @@ use std::time::Duration;
 /// redirect is served by the normal web host and is not rate limited.
 const LATEST_RELEASE: &str = "https://github.com/TonySen1/clipforge/releases/latest";
 
-/// Release page opened when the user acts on the notice.
-pub const RELEASES_PAGE: &str = "https://github.com/TonySen1/clipforge/releases/latest";
-
 /// How long to wait after launch before the first request.
 ///
 /// Import and preview setup are the priority at startup; delaying the request
 /// keeps it off the critical path and out of the way of a slow network.
-const STARTUP_DELAY: Duration = Duration::from_secs(6);
+pub const STARTUP_DELAY: Duration = Duration::from_secs(6);
 
 /// Hard cap on the request, so a network stall cannot pin a thread forever.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,12 +30,18 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateEvent {
     /// A newer release exists. `tag` is the raw tag (`v0.1.4`).
-    Available { tag: String, version: Version },
-    /// Already current, or nothing newer to report. Silently ignored.
+    Available {
+        tag: String,
+        version: Version,
+    },
+    /// Already current, or nothing newer to report.
     UpToDate,
-    /// The check failed. Logged, never shown: a machine that is offline should
-    /// not get an error banner about updates.
+    /// The check failed. Details are logged for diagnostics.
     Failed(String),
+    Progress(u8),
+    InstallerOpen,
+    InstallerClosed(String),
+    DownloadFailed(String, &'static str, String),
 }
 
 /// Spawns the check. Returns a receiver the UI polls.
@@ -56,7 +55,6 @@ pub fn check_async(ctx: egui::Context) -> Receiver<UpdateEvent> {
     std::thread::Builder::new()
         .name("clipforge-update".to_owned())
         .spawn(move || {
-            std::thread::sleep(STARTUP_DELAY);
             let event = match current {
                 Some(current) => fetch(current),
                 None => UpdateEvent::Failed("unparsable CARGO_PKG_VERSION".to_owned()),
@@ -77,7 +75,7 @@ fn fetch(current: Version) -> UpdateEvent {
             Ok(event) => event,
             Err(err) => UpdateEvent::Failed(err),
         },
-        Ok(None) => UpdateEvent::UpToDate,
+        Ok(None) => UpdateEvent::Failed("no published release".into()),
         Err(err) => UpdateEvent::Failed(err),
     }
 }
@@ -163,12 +161,29 @@ fn tag_from_location(location: &str) -> Option<&str> {
 
 /// Drains the channel; returns the first event once it arrives.
 pub fn poll(rx: &Receiver<UpdateEvent>) -> Option<UpdateEvent> {
-    rx.try_recv().ok()
+    match rx.try_recv() {
+        Ok(event) => Some(event),
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            Some(UpdateEvent::Failed("worker disconnected".into()))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires github.com"]
+    fn live_release_check() {
+        let result = fetch(Version::parse("0.0.0").unwrap());
+        assert!(
+            matches!(result, UpdateEvent::Available { .. }),
+            "{result:?}"
+        );
+        println!("{result:?}");
+    }
 
     fn current() -> Version {
         Version::parse("0.1.3").unwrap()

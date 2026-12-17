@@ -28,6 +28,8 @@ log = { workspace = true }
 env_logger = { workspace = true }
 cpal = "0.18"
 ureq = { workspace = true }
+sha2 = "0.10"
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

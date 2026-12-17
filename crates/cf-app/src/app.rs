@@ -198,9 +198,9 @@ pub struct ClipForgeApp {
 
     // --- update check ---------------------------------------------------
     /// Receiver from the one-shot GitHub release check.
-    update_rx: std::sync::mpsc::Receiver<crate::update::UpdateEvent>,
-    /// Newer tag found, shown in the status bar until clicked or dismissed.
-    update_available: Option<String>,
+    update_rx: Option<std::sync::mpsc::Receiver<crate::update::UpdateEvent>>,
+    update_due: Instant,
+    update_status: about::UpdateStatus,
 
     // --- P5: export -----------------------------------------------------
     export_open: bool,
@@ -238,20 +238,12 @@ impl ClipForgeApp {
     pub fn new(cc: &CreationContext<'_>) -> Self {
         crate::win_dpi::install(cc, crate::win_dpi::MIN_WINDOW_SIZE);
 
-        let app = Self::with_context(
-            &cc.egui_ctx,
-            Preferences::load(),
-            crate::update::check_async(cc.egui_ctx.clone()),
-        );
+        let app = Self::with_context(&cc.egui_ctx, Preferences::load());
         app.importer.discover(app.prefs.ffmpeg_path.clone());
         app
     }
 
-    fn with_context(
-        ctx: &Context,
-        prefs: Preferences,
-        update_rx: std::sync::mpsc::Receiver<crate::update::UpdateEvent>,
-    ) -> Self {
+    fn with_context(ctx: &Context, prefs: Preferences) -> Self {
         i18n::set_locale(prefs.locale);
 
         let font = cf_ui::fonts::install(ctx);
@@ -269,8 +261,9 @@ impl ClipForgeApp {
             logo_dark,
             mark,
             captured_paths: Vec::new(),
-            update_rx,
-            update_available: None,
+            update_rx: None,
+            update_due: Instant::now() + crate::update::STARTUP_DELAY,
+            update_status: about::UpdateStatus::Idle,
             settings_open: false,
             about_open: false,
             status: StatusMessage::Ready,
@@ -505,24 +498,23 @@ impl ClipForgeApp {
                         .color(engine_color),
                 );
 
-                // Update notice sits left of the engine label and only appears
-                // when a newer tag exists. Deliberately quiet: a check that
-                // finds nothing leaves no trace at all.
-                if let Some(tag) = self.update_available.clone() {
+                if let Some(text) = self.update_status.message() {
+                    use about::UpdateStatus;
                     ui.add_space(10.0);
-                    let label = tr("update.available").replace("{}", &tag);
-                    let response = ui
-                        .add(
-                            egui::Label::new(egui::RichText::new(label).size(11.0).color(p.accent))
-                                .sense(egui::Sense::click()),
-                        )
-                        .on_hover_text(tr("update.open_release"));
-                    if response.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if response.clicked() {
-                        ui.ctx()
-                            .open_url(egui::OpenUrl::new_tab(crate::update::RELEASES_PAGE));
+                    let label = egui::RichText::new(text).size(11.5);
+                    match self.update_status {
+                        UpdateStatus::Available(_) | UpdateStatus::DownloadFailed(..) => {
+                            if ui
+                                .link(label.color(p.accent))
+                                .on_hover_text(tr("update.hint"))
+                                .clicked()
+                            {
+                                self.download_update(ui.ctx());
+                            }
+                        }
+                        _ => {
+                            ui.label(label.color(p.text_secondary));
+                        }
                     }
                 }
             });
@@ -2281,24 +2273,60 @@ impl ClipForgeApp {
         self.importer.import(path, id);
     }
 
-    /// Drains worker events. Called once per frame before drawing.
-    /// Turns an arrived update check into a status-bar notice.
-    ///
-    /// A failure is logged only: being offline, behind a proxy, or rate-limited
-    /// is not something to interrupt the user about.
-    fn poll_update(&mut self) {
-        let Some(event) = crate::update::poll(&self.update_rx) else {
+    fn check_updates(&mut self, ctx: &Context) {
+        if self.update_rx.is_none() {
+            self.update_status = about::UpdateStatus::Checking;
+            self.update_rx = Some(crate::update::check_async(ctx.clone()));
+        }
+    }
+
+    fn poll_update(&mut self, ctx: &Context) {
+        use crate::update::UpdateEvent;
+        use about::UpdateStatus;
+        if self.update_status == UpdateStatus::Idle {
+            let delay = self.update_due.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                self.check_updates(ctx);
+            } else {
+                ctx.request_repaint_after(delay);
+            }
+        }
+        while let Some(event) = self.update_rx.as_ref().and_then(crate::update::poll) {
+            self.update_status = match event {
+                UpdateEvent::Progress(percent) => UpdateStatus::Downloading(percent),
+                UpdateEvent::InstallerOpen => UpdateStatus::InstallerOpen,
+                UpdateEvent::Available { tag, .. } | UpdateEvent::InstallerClosed(tag) => {
+                    UpdateStatus::Available(tag)
+                }
+                UpdateEvent::UpToDate => UpdateStatus::Current,
+                UpdateEvent::Failed(detail) => {
+                    log::debug!("update check failed: {detail}");
+                    UpdateStatus::Failed
+                }
+                UpdateEvent::DownloadFailed(tag, key, detail) => {
+                    log::warn!("update download or launch failed: {detail}");
+                    UpdateStatus::DownloadFailed(tag, key)
+                }
+            };
+            if !matches!(
+                self.update_status,
+                UpdateStatus::Downloading(_) | UpdateStatus::InstallerOpen
+            ) {
+                self.update_rx = None;
+            }
+        }
+    }
+
+    fn download_update(&mut self, ctx: &Context) {
+        use about::UpdateStatus;
+        if self.update_rx.is_some() {
             return;
-        };
-        match event {
-            crate::update::UpdateEvent::Available { tag, .. } => {
-                log::info!("a newer release is available: {tag}");
-                self.update_available = Some(tag);
-            }
-            crate::update::UpdateEvent::UpToDate => log::debug!("update check: up to date"),
-            crate::update::UpdateEvent::Failed(detail) => {
-                log::debug!("update check failed: {detail}");
-            }
+        }
+        if let UpdateStatus::Available(tag) | UpdateStatus::DownloadFailed(tag, _) =
+            &self.update_status
+        {
+            self.update_rx = Some(crate::update::installer::start(ctx.clone(), tag.clone()));
+            self.update_status = UpdateStatus::Downloading(0);
         }
     }
 
@@ -2488,15 +2516,19 @@ impl ClipForgeApp {
             } else {
                 self.logo_light.as_ref()
             };
-            if about::show(
+            match about::show(
                 ctx,
                 &self.palette,
                 logo,
                 &self.icons,
                 env!("CARGO_PKG_VERSION"),
                 self.font,
+                &self.update_status,
             ) {
-                self.about_open = false;
+                Some(about::Action::Close) => self.about_open = false,
+                Some(about::Action::Check) => self.check_updates(ctx),
+                Some(about::Action::Download) => self.download_update(ctx),
+                None => {}
             }
         }
     }
@@ -2529,7 +2561,7 @@ impl eframe::App for ClipForgeApp {
         self.poll_preview(&ctx);
         self.poll_audio(&ctx);
         self.poll_export();
-        self.poll_update();
+        self.poll_update(&ctx);
         self.handle_shortcuts(&ctx);
         self.sync_min_inner_size(&ctx);
         self.maybe_follow_system_theme(&ctx);
@@ -2751,10 +2783,83 @@ mod project_tests {
     }
 
     #[test]
+    fn update_check_deduplicates_and_reports_results() {
+        use crate::update::UpdateEvent;
+        use about::UpdateStatus;
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        app.poll_update(&ctx);
+        assert_eq!(app.update_status, UpdateStatus::Idle);
+        for (event, expected) in [
+            (UpdateEvent::Failed("offline".into()), UpdateStatus::Failed),
+            (UpdateEvent::UpToDate, UpdateStatus::Current),
+            (
+                UpdateEvent::Available {
+                    tag: "v2.0.0".into(),
+                    version: cf_core::version::Version::parse("2.0.0").unwrap(),
+                },
+                UpdateStatus::Available("v2.0.0".into()),
+            ),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.update_rx = Some(rx);
+            app.update_status = UpdateStatus::Checking;
+            app.check_updates(&ctx);
+            tx.send(event).unwrap();
+            app.poll_update(&ctx);
+            assert_eq!(app.update_status, expected);
+            assert!(app.update_rx.is_none());
+            app.update_due = Instant::now();
+            app.poll_update(&ctx);
+            assert!(app.update_rx.is_none());
+        }
+        eframe::App::on_exit(&mut app);
+    }
+
+    #[test]
+    fn download_keeps_the_worker_until_failure_or_installer_exit() {
+        use crate::update::UpdateEvent;
+        use about::UpdateStatus;
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        for failed in [true, false] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.update_rx = Some(rx);
+            app.update_status = UpdateStatus::Available("v2.0.0".into());
+            app.download_update(&ctx);
+            tx.send(UpdateEvent::Progress(35)).unwrap();
+            app.poll_update(&ctx);
+            assert_eq!(app.update_status, UpdateStatus::Downloading(35));
+            if failed {
+                tx.send(UpdateEvent::DownloadFailed(
+                    "v2.0.0".into(),
+                    "update.verify_failed",
+                    "invalid digest".into(),
+                ))
+                .unwrap();
+                app.poll_update(&ctx);
+                assert_eq!(
+                    app.update_status,
+                    UpdateStatus::DownloadFailed("v2.0.0".into(), "update.verify_failed")
+                );
+            } else {
+                tx.send(UpdateEvent::InstallerOpen).unwrap();
+                app.poll_update(&ctx);
+                assert_eq!(app.update_status, UpdateStatus::InstallerOpen);
+                tx.send(UpdateEvent::InstallerClosed("v2.0.0".into()))
+                    .unwrap();
+                app.poll_update(&ctx);
+                assert_eq!(app.update_status, UpdateStatus::Available("v2.0.0".into()));
+            }
+            assert!(app.update_rx.is_none());
+        }
+        eframe::App::on_exit(&mut app);
+    }
+
+    #[test]
     fn last_removal_forgets_export_destination_and_edits() {
         let ctx = Context::default();
-        let mut app =
-            ClipForgeApp::with_context(&ctx, Preferences::default(), std::sync::mpsc::channel().1);
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
         let first = add_video(&mut app, "first.mp4");
         app.open_export();
         assert_eq!(app.export_output_text, "first-edited.mp4");

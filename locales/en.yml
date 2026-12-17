@@ -30,8 +30,22 @@ timeline:
   zoom_out: Zoom out
 
 update:
-  available: "New version {} — open download page"
-  open_release: Opens the releases page in your browser
+  check: Check for updates
+  checking: Checking…
+  current: You’re up to date
+  failed: Check failed. Check your connection and try again.
+  available: "New version {}"
+  download: "Download update"
+  hint: "Download and open the setup wizard"
+  progress: "Downloading update {}%"
+  downloading: "Downloading…"
+  opened: "Installer opened"
+  retry: "{} · Retry"
+  download_failed: "Download failed"
+  timeout: "Download timed out"
+  verify_failed: "Installer verification failed"
+  storage_failed: "Cannot create temporary folder"
+  launch_failed: "Cannot start installer"
 
 settings:
   title: Settings

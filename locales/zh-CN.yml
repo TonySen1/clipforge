@@ -30,8 +30,22 @@ timeline:
   zoom_out: 缩小
 
 update:
-  available: "有新版本 {} — 打开下载页"
-  open_release: 在浏览器中打开 Release 页面
+  check: 检查更新
+  checking: 正在检查…
+  current: 已是最新版本
+  failed: 检查失败，请检查网络后重试。
+  available: "有新版本 {}"
+  download: "下载更新"
+  hint: "下载安装包并打开安装向导"
+  progress: "正在下载更新 {}%"
+  downloading: "正在下载…"
+  opened: "安装向导已打开"
+  retry: "{}，点击重试"
+  download_failed: "安装包下载失败"
+  timeout: "下载超时"
+  verify_failed: "安装包校验失败"
+  storage_failed: "无法创建临时目录"
+  launch_failed: "无法启动安装向导"
 
 settings:
   title: 设置

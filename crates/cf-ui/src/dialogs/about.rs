@@ -14,6 +14,38 @@ use egui::{
 /// the About copy cannot drift apart.
 pub const REPOSITORY_URL: &str = "https://github.com/TonySen1/clipforge";
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum UpdateStatus {
+    Idle,
+    Checking,
+    Current,
+    Failed,
+    Available(String),
+    Downloading(u8),
+    InstallerOpen,
+    DownloadFailed(String, &'static str),
+}
+
+impl UpdateStatus {
+    pub fn message(&self) -> Option<String> {
+        match self {
+            Self::Available(tag) => Some(tr("update.available").replace("{}", tag)),
+            Self::Downloading(percent) => {
+                Some(tr("update.progress").replace("{}", &percent.to_string()))
+            }
+            Self::InstallerOpen => Some(tr("update.opened")),
+            Self::DownloadFailed(_, key) => Some(tr("update.retry").replace("{}", &tr(key))),
+            _ => None,
+        }
+    }
+}
+
+pub enum Action {
+    Close,
+    Check,
+    Download,
+}
+
 pub fn show(
     ctx: &Context,
     p: &Palette,
@@ -21,8 +53,9 @@ pub fn show(
     icons: &IconSet,
     version: &str,
     font: FontSource,
-) -> bool {
-    let mut close = false;
+    update: &UpdateStatus,
+) -> Option<Action> {
+    let mut action = None;
 
     let frame = Frame::new()
         .fill(p.bg_elevated)
@@ -69,15 +102,57 @@ pub fn show(
             row(ui, p, &tr("about.ffmpeg"), &tr("about.ffmpeg_value"));
             row(ui, p, &tr("about.font"), font.label());
 
-            ui.add_space(18.0);
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| match update {
+                UpdateStatus::Current => {
+                    ui.label(tr("update.current"));
+                }
+                UpdateStatus::Failed => {
+                    ui.label(tr("update.failed"));
+                }
+                UpdateStatus::DownloadFailed(_, key) => {
+                    ui.label(tr(key));
+                }
+                _ => {
+                    if let Some(text) = update.message() {
+                        ui.label(text);
+                    } else {
+                        ui.add_space(18.0);
+                    }
+                }
+            });
+            ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if subtle_button(ui, p, tr("about.close")).clicked() {
-                    close = true;
+                    action = Some(Action::Close);
+                }
+                let (key, next) = match update {
+                    UpdateStatus::Available(_) | UpdateStatus::DownloadFailed(..) => {
+                        ("update.download", Some(Action::Download))
+                    }
+                    UpdateStatus::Checking => ("update.checking", None),
+                    UpdateStatus::Downloading(_) => ("update.downloading", None),
+                    UpdateStatus::InstallerOpen => ("update.download", None),
+                    _ => ("update.check", Some(Action::Check)),
+                };
+                let button = ui
+                    .add_enabled_ui(next.is_some(), |ui| subtle_button(ui, p, tr(key)))
+                    .inner;
+                if button.clicked() {
+                    action = next;
+                } else if matches!(next, Some(Action::Download)) {
+                    button.on_hover_text(tr("update.hint"));
                 }
             });
         });
 
-    close || response.should_close()
+    if response.should_close() {
+        Some(Action::Close)
+    } else {
+        action
+    }
 }
 
 /// Version line plus the cat. Both open the repository, so the version number
