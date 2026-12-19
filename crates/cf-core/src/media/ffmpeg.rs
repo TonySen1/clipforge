@@ -237,6 +237,19 @@ fn has_encoder(listing: &str, name: &str) -> bool {
     })
 }
 
+/// Background scans should yield to the interactive preview and exports.
+pub(crate) fn analysis_command(program: &Path) -> Command {
+    let mut cmd = hidden_command(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    cmd
+}
+
 /// Builds a `Command` with the child process's console window suppressed.
 ///
 /// Every FFmpeg call goes through here: spawning without this flag flashes a

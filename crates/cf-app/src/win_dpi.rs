@@ -92,14 +92,15 @@ mod win32 {
     use std::mem;
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, NTSTATUS, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
     use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, GWL_EXSTYLE, GWL_STYLE, MINMAXINFO, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS,
-        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_NCDESTROY,
-        WM_WINDOWPOSCHANGING,
+        GetWindowLongW, GWL_EXSTYLE, GWL_STYLE, MINMAXINFO, SIZE_MINIMIZED, SWP_NOMOVE, SWP_NOSIZE,
+        WINDOWPOS, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+        WM_NCDESTROY, WM_SIZE, WM_WINDOWPOSCHANGING,
     };
 
     /// Unique identifier for our ComCtl32 window subclass (`"CFDP"`).
@@ -211,9 +212,19 @@ mod win32 {
                 (*state_ptr).in_size_move = true;
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
+            WM_SIZE if wparam != SIZE_MINIMIZED as usize && lparam != 0 => {
+                // Let winit resize the swap chain before invalidating the entire
+                // client area, including pixels newly exposed by live resize.
+                let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                res
+            }
             WM_EXITSIZEMOVE => {
                 (*state_ptr).in_size_move = false;
-                DefSubclassProc(hwnd, msg, wparam, lparam)
+                let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+                // A paint during the modal sizing loop can use the preceding size.
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                res
             }
             WM_DPICHANGED => {
                 let new_dpi = (wparam as u32) & 0xffff;
@@ -245,6 +256,7 @@ mod win32 {
                 // and `WM_GETMINMAXINFO` below before this call returns.
                 let res = DefSubclassProc(hwnd, msg, wparam, lparam);
                 (*state_ptr).active_dpi_change = prev;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
                 res
             }
             WM_WINDOWPOSCHANGING => {

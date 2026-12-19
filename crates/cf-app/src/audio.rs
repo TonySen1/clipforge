@@ -169,9 +169,15 @@ impl AudioEngine {
     /// frame comparison re-syncs the picture instead of stalling.
     pub fn play_from(&self, at: Time) {
         let cursor = {
-            let Ok(buffers) = self.shared.buffers.lock() else {
+            let Ok(mut buffers) = self.shared.buffers.lock() else {
                 return;
             };
+            while buffers
+                .front()
+                .is_some_and(|b| b.start.saturating_add(b.duration()) <= at)
+            {
+                buffers.pop_front();
+            }
             match buffers.front() {
                 Some(front) => front.frame_at(at).unwrap_or(0) as u64,
                 None => 0,
@@ -189,6 +195,10 @@ impl AudioEngine {
 
     pub fn is_playing(&self) -> bool {
         self.shared.playing.load(Ordering::Relaxed)
+    }
+
+    pub fn has_room(&self) -> bool {
+        self.shared.buffers.lock().is_ok_and(|b| b.len() < 2)
     }
 
     /// Whether queued audio covers `at`, i.e. playback can start without a
@@ -272,8 +282,18 @@ fn fill(shared: &Shared, output: &mut [f32]) {
             .front()
             .is_some_and(|front| cursor >= front.frames())
         {
-            buffers.pop_front();
+            let previous = buffers.pop_front().unwrap();
             cursor = 0;
+            // Do not pull future audio across an empty or silent timeline span.
+            let end = previous.start.saturating_add(previous.duration());
+            if buffers
+                .front()
+                .is_some_and(|next| next.start > end.saturating_add(Time::from_micros(1000)))
+            {
+                shared.playing.store(false, Ordering::Relaxed);
+                shared.cursor.store(0, Ordering::Relaxed);
+                return;
+            }
         }
 
         let Some(front) = buffers.front() else {
@@ -493,7 +513,7 @@ mod tests {
         {
             let mut buffers = shared.buffers.lock().unwrap();
             buffers.push_back(chunk(0.0, 2, 0.5));
-            buffers.push_back(chunk(1.0, 2, 0.25));
+            buffers.push_back(chunk(2.0 / SAMPLE_RATE as f64, 2, 0.25));
         }
         shared.playing.store(true, Ordering::Relaxed);
 
@@ -508,6 +528,22 @@ mod tests {
         assert!((out[7] - 0.25).abs() < 1e-6);
         assert_eq!(out[8], 0.0);
         assert!(!shared.playing.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn gap_does_not_play_next_clip_early() {
+        let shared = Shared::new();
+        {
+            let mut b = shared.buffers.lock().unwrap();
+            b.push_back(chunk(0., 2, 0.5));
+            b.push_back(chunk(1., 2, 0.25));
+        }
+        shared.playing.store(true, Ordering::Relaxed);
+        let mut out = [0.; 8];
+        fill(&shared, &mut out);
+        assert_eq!(&out[4..], &[0.; 4]);
+        assert!(!shared.playing.load(Ordering::Relaxed));
+        assert_eq!(shared.buffers.lock().unwrap().len(), 1);
     }
 
     #[test]

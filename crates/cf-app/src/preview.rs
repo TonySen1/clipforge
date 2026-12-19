@@ -1,30 +1,105 @@
-//! Preview decode worker.
-//!
-//! Two responsibilities, kept deliberately separate:
-//!
-//! * **Seek decoding** runs on the worker thread itself. Each request is one
-//!   short FFmpeg process (~85 ms measured), so a blocking call is fine.
-//! * **Playback** runs on its own thread. `ffmpeg -re` paces itself, so the
-//!   thread simply blocks on reads; stopping sets a flag and the thread exits
-//!   within one frame (~33 ms).
-//!
-//! The UI thread never decodes and never blocks on FFmpeg.
-//!
-//! Staleness is handled with a generation counter: every request carries the
-//! current generation, and the UI drops frames whose generation is not the one
-//! it is waiting for. That makes "latest wins" fall out for free.
-
+//! Cancellable single-frame seeks and bounded timeline playback.
 use crate::frame_cache::FrameCache;
-use cf_core::media::{
-    decode_frame, preview_size, FfmpegInstall, Frame, MediaInfo, PlaybackProcess, PreviewSize,
-};
+use cf_core::media::preview::{decode_cancellable, DecodeCancel};
+use cf_core::media::{preview_size, FfmpegInstall, Frame, MediaInfo, PlaybackProcess, PreviewSize};
 use cf_core::time::Time;
 use cf_core::SourceId;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
-use std::thread::JoinHandle;
+
+type StripKey = (SourceId, usize);
+type Sample = (StripKey, Arc<Frame>);
+type StripJob = (StripKey, Arc<cf_core::media::KeyframeStrip>);
+
+/// Independent of FFmpeg so a cold seek never stalls pointer feedback.
+pub struct Samples {
+    jobs: Sender<StripJob>,
+    ready: Receiver<Sample>,
+    wanted: Option<StripKey>,
+}
+impl Samples {
+    pub fn spawn(ctx: egui::Context) -> Self {
+        let (jobs, rx) = mpsc::channel::<StripJob>();
+        let (tx, ready) = mpsc::sync_channel(2);
+        std::thread::Builder::new()
+            .name("clipforge-samples".into())
+            .spawn(move || {
+                let mut cache = std::collections::VecDeque::<Sample>::new();
+                let mut bytes = 0;
+                let mut previous = None;
+                while let Ok(job) = rx.recv() {
+                    let ((id, index), strip) = rx.try_iter().last().unwrap_or(job);
+                    let neighbor = match previous {
+                        Some((source, last)) if source == id && last > index => {
+                            index.checked_sub(1)
+                        }
+                        _ => index.checked_add(1),
+                    };
+                    previous = Some((id, index));
+                    for n in [Some(index), neighbor]
+                        .into_iter()
+                        .flatten()
+                        .filter(|n| *n < strip.len())
+                    {
+                        let key = (id, n);
+                        let frame = if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+                            cache.remove(pos).unwrap().1
+                        } else {
+                            let Ok(frame) = strip.decode(n) else {
+                                continue;
+                            };
+                            bytes += frame.byte_len();
+                            Arc::new(frame)
+                        };
+                        cache.push_back((key, frame.clone()));
+                        while bytes > 32 * 1024 * 1024 {
+                            bytes -= cache.pop_front().unwrap().1.byte_len();
+                        }
+                        if n == index {
+                            if tx.send((key, frame)).is_err() {
+                                return;
+                            }
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            })
+            .expect("spawning sample worker");
+        Self {
+            jobs,
+            ready,
+            wanted: None,
+        }
+    }
+    pub fn request(
+        &mut self,
+        id: SourceId,
+        strip: Arc<cf_core::media::KeyframeStrip>,
+        at: Time,
+    ) -> bool {
+        let Some(index) = strip.index_at_or_before(at) else {
+            return false;
+        };
+        let key = (id, index);
+        if self.wanted != Some(key) {
+            let _ = self.jobs.send((key, strip));
+        }
+        self.wanted = Some(key);
+        true
+    }
+    pub fn clear(&mut self) {
+        self.wanted = None;
+    }
+    pub fn take(&mut self) -> Option<Sample> {
+        self.ready
+            .try_iter()
+            .filter(|(k, _)| Some(*k) == self.wanted)
+            .last()
+    }
+}
 
 /// What the UI asks the worker to do.
 #[derive(Debug)]
@@ -34,11 +109,6 @@ pub enum PreviewRequest {
         generation: u64,
         time: Time,
         precise: bool,
-    },
-    /// Start continuous playback from `from`.
-    Play {
-        generation: u64,
-        from: Time,
     },
     Stop,
     /// Switch sources. `max_edge` caps the decoded resolution.
@@ -61,43 +131,53 @@ pub enum PreviewEvent {
         generation: u64,
         frame: Frame,
         size: PreviewSize,
-        playing: bool,
     },
     Failed {
         generation: u64,
         detail: String,
     },
-    PlaybackFinished,
 }
 
 /// Handle to the worker thread.
 pub struct PreviewWorker {
-    tx: Sender<PreviewRequest>,
+    tx: Sender<(PreviewRequest, DecodeCancel)>,
+    active: DecodeCancel,
+    ctx: egui::Context,
     events: Receiver<PreviewEvent>,
 }
 
 impl PreviewWorker {
     pub fn spawn(ctx: egui::Context) -> Self {
-        let (tx, rx) = mpsc::channel::<PreviewRequest>();
+        let (tx, rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel::<PreviewEvent>();
 
+        let repaint = ctx.clone();
         std::thread::Builder::new()
             .name("clipforge-preview".to_owned())
-            .spawn(move || run_loop(rx, event_tx, ctx))
+            .spawn(move || run_loop(rx, event_tx, repaint))
             .expect("spawning the preview worker");
 
-        Self { tx, events }
+        Self {
+            tx,
+            events,
+            active: DecodeCancel::default(),
+            ctx,
+        }
     }
 
-    pub fn send(&self, request: PreviewRequest) {
-        let _ = self.tx.send(request);
+    pub fn wake_after(&self, delay: Duration) {
+        self.ctx.request_repaint_after(delay);
+    }
+    pub fn send(&mut self, request: PreviewRequest) {
+        self.active.cancel();
+        self.active = DecodeCancel::default();
+        let _ = self.tx.send((request, self.active.clone()));
     }
 
     /// Drains pending events, collapsing any burst of frames into the newest.
     pub fn drain(&self) -> DrainedEvents {
         let mut newest_frame = None;
         let mut failures = Vec::new();
-        let mut finished = false;
 
         loop {
             match self.events.try_recv() {
@@ -105,19 +185,17 @@ impl PreviewWorker {
                     generation,
                     frame,
                     size,
-                    playing,
                 }) => {
                     newest_frame = Some(IncomingFrame {
                         generation,
                         frame,
                         size,
-                        playing,
                     });
                 }
                 Ok(PreviewEvent::Failed { generation, detail }) => {
                     failures.push((generation, detail));
                 }
-                Ok(PreviewEvent::PlaybackFinished) => finished = true,
+
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
@@ -125,7 +203,6 @@ impl PreviewWorker {
         DrainedEvents {
             newest_frame,
             failures,
-            finished,
         }
     }
 }
@@ -135,13 +212,11 @@ pub struct IncomingFrame {
     pub generation: u64,
     pub frame: Frame,
     pub size: PreviewSize,
-    pub playing: bool,
 }
 
 pub struct DrainedEvents {
     pub newest_frame: Option<IncomingFrame>,
     pub failures: Vec<(u64, String)>,
-    pub finished: bool,
 }
 
 struct ActiveSource {
@@ -152,65 +227,22 @@ struct ActiveSource {
     size: PreviewSize,
 }
 
-/// A running playback thread.
-struct Playback {
-    stop: Arc<AtomicBool>,
-    handle: JoinHandle<()>,
-}
-
-impl Playback {
-    fn stop(self) {
-        // The thread checks this flag after every frame; with `-re` a blocked
-        // read returns within one frame interval, so joining is quick.
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = self.handle.join();
+impl Drop for PreviewWorker {
+    fn drop(&mut self) {
+        self.active.cancel();
     }
 }
 
-fn run_loop(rx: Receiver<PreviewRequest>, event_tx: Sender<PreviewEvent>, ctx: egui::Context) {
+fn run_loop(
+    rx: Receiver<(PreviewRequest, DecodeCancel)>,
+    event_tx: Sender<PreviewEvent>,
+    ctx: egui::Context,
+) {
     let mut source: Option<ActiveSource> = None;
-    let mut playback: Option<Playback> = None;
-    // Survives across seeks: scrubbing revisits neighbours constantly, and a
-    // hit avoids starting an FFmpeg process entirely.
     let mut cache = FrameCache::default();
-    // Requests read from the channel before they are handled. Keeping them
-    // here (rather than handling straight from `recv`) lets the loop see what
-    // else is waiting and skip Seek requests a newer one has superseded.
-    let mut pending: std::collections::VecDeque<PreviewRequest> = std::collections::VecDeque::new();
-
-    loop {
-        let request = match pending.pop_front() {
-            Some(request) => request,
-            None => match rx.recv() {
-                Ok(request) => request,
-                Err(_) => break,
-            },
-        };
-        // Pull in everything already queued so the staleness check below is
-        // accurate. A drag produces one Seek per pointer move.
-        while let Ok(request) = rx.try_recv() {
-            pending.push_back(request);
-        }
-
-        // A seek is stale when a newer seek is already waiting behind it;
-        // decoding it would only delay the position the user actually wants.
-        if let PreviewRequest::Seek { generation, .. } = &request {
-            let superseded = pending.iter().any(|queued| {
-                matches!(queued, PreviewRequest::Seek { generation: newer, .. } if newer > generation)
-            });
-            if superseded {
-                log::debug!("skipping stale seek {generation}");
-                continue;
-            }
-        }
-
+    while let Ok((request, cancel)) = rx.recv() {
         match request {
-            PreviewRequest::Shutdown => {
-                if let Some(playback) = playback.take() {
-                    playback.stop();
-                }
-                break;
-            }
+            PreviewRequest::Shutdown => break,
             PreviewRequest::Source {
                 id,
                 install,
@@ -218,9 +250,6 @@ fn run_loop(rx: Receiver<PreviewRequest>, event_tx: Sender<PreviewEvent>, ctx: e
                 info,
                 max_edge,
             } => {
-                if let Some(playback) = playback.take() {
-                    playback.stop();
-                }
                 let size = preview_size(&info, max_edge);
                 source = Some(ActiveSource {
                     id,
@@ -233,18 +262,14 @@ fn run_loop(rx: Receiver<PreviewRequest>, event_tx: Sender<PreviewEvent>, ctx: e
             PreviewRequest::ClearCache => {
                 cache.clear();
             }
-            PreviewRequest::Stop => {
-                if let Some(playback) = playback.take() {
-                    playback.stop();
-                }
-            }
+            PreviewRequest::Stop => {}
             PreviewRequest::Seek {
                 generation,
                 time,
                 precise,
             } => {
-                if let Some(playback) = playback.take() {
-                    playback.stop();
+                if cancel.cancelled() {
+                    continue;
                 }
                 let Some(active) = &source else { continue };
                 let rate = active.info.video.frame_rate;
@@ -258,31 +283,30 @@ fn run_loop(rx: Receiver<PreviewRequest>, event_tx: Sender<PreviewEvent>, ctx: e
                         generation,
                         frame,
                         size: active.size,
-                        playing: false,
                     });
                     ctx.request_repaint();
                     continue;
                 }
 
-                // The strip frame for a scrub is painted by the app directly, so
-                // this worker only has to produce the exact frame. Precise
-                // seeks (frame stepping, release) take the same path.
-
-                match decode_frame(
+                let result = decode_cancellable(
                     &active.install,
                     &active.path,
                     &active.info,
                     time,
                     active.size,
                     precise,
-                ) {
+                    &cancel,
+                );
+                if cancel.cancelled() {
+                    continue;
+                }
+                match result {
                     Ok(frame) => {
                         cache.insert(active.id, rate, frame.clone());
                         let _ = event_tx.send(PreviewEvent::Frame {
                             generation,
                             frame,
                             size: active.size,
-                            playing: false,
                         });
                     }
                     Err(err) => {
@@ -294,89 +318,232 @@ fn run_loop(rx: Receiver<PreviewRequest>, event_tx: Sender<PreviewEvent>, ctx: e
                 }
                 ctx.request_repaint();
             }
-            PreviewRequest::Play { generation, from } => {
-                if let Some(playback) = playback.take() {
-                    playback.stop();
-                }
-                let Some(active) = &source else { continue };
-
-                let install = active.install.clone();
-                let path = active.path.clone();
-                let info = active.info.clone();
-                let size = active.size;
-                let stop = Arc::new(AtomicBool::new(false));
-                let stop_flag = stop.clone();
-                let events = event_tx.clone();
-                let ctx = ctx.clone();
-
-                let handle = std::thread::Builder::new()
-                    .name("clipforge-playback".to_owned())
-                    .spawn(move || {
-                        playback_thread(
-                            install, path, info, from, size, generation, stop_flag, events, ctx,
-                        )
-                    })
-                    .expect("spawning the playback thread");
-
-                playback = Some(Playback { stop, handle });
-            }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn playback_thread(
-    install: Arc<FfmpegInstall>,
-    path: PathBuf,
-    info: Arc<MediaInfo>,
-    from: Time,
-    size: PreviewSize,
-    generation: u64,
-    stop: Arc<AtomicBool>,
-    events: Sender<PreviewEvent>,
-    ctx: egui::Context,
-) {
-    let process = match PlaybackProcess::spawn(&install, &path, &info, from, size) {
-        Ok(process) => process,
-        Err(err) => {
-            let _ = events.send(PreviewEvent::Failed {
-                generation,
-                detail: err.detail(),
-            });
-            ctx.request_repaint();
-            return;
-        }
-    };
+#[derive(Clone)]
+pub struct Span {
+    pub path: PathBuf,
+    pub info: Arc<MediaInfo>,
+    pub start: Time,
+    pub end: Time,
+    pub source_in: Time,
+}
 
-    let mut process = process;
-    let mut buf = Vec::new();
+const AHEAD: usize = 5;
+enum Packet {
+    Picture(Frame),
+    End(Time),
+    Failed(String),
+}
 
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        match process.next_frame(&mut buf) {
-            Some(frame) => {
-                // Dropping the event when the UI has moved on is cheaper than
-                // queueing frames nobody will render.
-                if events
-                    .send(PreviewEvent::Frame {
-                        generation,
-                        frame,
+/// A private channel per transport run prevents late frames or EOF from
+/// affecting a subsequent play. Dropping the receiver unblocks a full sender.
+pub struct Playback {
+    cancel: DecodeCancel,
+    frames: Receiver<Packet>,
+    recycle: mpsc::SyncSender<Vec<u8>>,
+    pending: Option<Packet>,
+    anchor: Option<(Instant, Time)>,
+    started: Instant,
+    shown: u64,
+    skipped: u64,
+}
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        log::debug!(
+            "preview: {} presented, {} late frames skipped",
+            self.shown,
+            self.skipped
+        );
+    }
+}
+
+impl PreviewWorker {
+    pub fn play(
+        &mut self,
+        install: Arc<FfmpegInstall>,
+        spans: Vec<Span>,
+        from: Time,
+        edge: u32,
+    ) -> Playback {
+        self.send(PreviewRequest::Stop);
+        let (tx, frames) = mpsc::sync_channel(AHEAD);
+        let (recycle, buffers) = mpsc::sync_channel(AHEAD + 3);
+        let cancel = DecodeCancel::default();
+        let token = cancel.clone();
+        let ctx = self.ctx.clone();
+        let started = Instant::now();
+        std::thread::Builder::new()
+            .name("clipforge-playback".into())
+            .spawn(move || {
+                let send = |packet| {
+                    if token.cancelled() || tx.send(packet).is_err() {
+                        return false;
+                    }
+                    ctx.request_repaint();
+                    true
+                };
+                let mut cursor = from;
+                for span in spans {
+                    if token.cancelled() {
+                        return;
+                    }
+                    if span.start > cursor
+                        && !send(Packet::Picture(Frame {
+                            width: 2,
+                            height: 2,
+                            rgba: [0, 0, 0, 255].repeat(4),
+                            time: cursor,
+                        }))
+                    {
+                        return;
+                    }
+                    let size = preview_size(&span.info, edge);
+                    let mut process = match PlaybackProcess::prefetch(
+                        &install,
+                        &span.path,
+                        &span.info,
+                        span.source_in,
                         size,
-                        playing: true,
-                    })
-                    .is_err()
-                {
-                    return;
+                        &token,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            send(Packet::Failed(e.detail()));
+                            return;
+                        }
+                    };
+                    let rate = span.info.video.frame_rate;
+                    let mut index = 0;
+                    loop {
+                        let at = span.start.saturating_add(rate.time_of_frame(index));
+                        if at >= span.end || token.cancelled() {
+                            break;
+                        }
+                        let mut buf = buffers.try_recv().unwrap_or_default();
+                        let Some(mut frame) = process.next_frame(&mut buf) else {
+                            if index == 0 {
+                                send(Packet::Failed("preview decoder returned no frames".into()));
+                                return;
+                            }
+                            break;
+                        };
+                        frame.time = at;
+                        if !send(Packet::Picture(frame)) {
+                            return;
+                        }
+                        index += 1;
+                    }
+                    cursor = span.end;
                 }
+                send(Packet::End(cursor));
+            })
+            .expect("spawning playback");
+        Playback {
+            cancel,
+            frames,
+            recycle,
+            pending: None,
+            anchor: None,
+            started,
+            shown: 0,
+            skipped: 0,
+        }
+    }
+}
+
+pub enum Presentation {
+    Picture(Frame),
+    Wait,
+    Finished(Time),
+    Failed(String),
+}
+impl Playback {
+    #[cfg(test)]
+    pub fn presented(&self) -> u64 {
+        self.shown
+    }
+    pub fn recycle(&self, frame: Frame) {
+        let _ = self.recycle.try_send(frame.rgba);
+    }
+    pub fn position(&self, now: Instant) -> Option<Time> {
+        self.anchor
+            .map(|(at, t)| t.saturating_add(Time::from_secs(now.duration_since(at).as_secs_f64())))
+    }
+    pub fn poll(&mut self, ctx: &egui::Context, audio: Option<Time>, now: Instant) -> Presentation {
+        let mut chosen = None;
+        let mut position = self.position(now);
+        if let Some(t) = audio {
+            self.anchor = Some((now, t));
+            position = Some(t);
+        }
+        for _ in 0..=AHEAD {
+            let packet = match self
+                .pending
+                .take()
+                .map(Ok)
+                .unwrap_or_else(|| self.frames.try_recv())
+            {
+                Ok(p) => p,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    return Presentation::Failed("preview channel closed".into())
+                }
+            };
+            let due = match &packet {
+                Packet::Picture(f) => f.time,
+                Packet::End(t) => *t,
+                Packet::Failed(_) => Time::ZERO,
+            };
+            if let Some(t) = position {
+                if due > t {
+                    self.pending = Some(packet);
+                    ctx.request_repaint_after(
+                        Duration::from_micros((due.micros() - t.micros()) as u64)
+                            .min(Duration::from_millis(33)),
+                    );
+                    break;
+                }
+            } else {
+                self.anchor = Some((now, due));
+                position = Some(due);
+                log::debug!(
+                    "preview first frame in {:?}",
+                    now.duration_since(self.started)
+                );
+            }
+            match packet {
+                Packet::Picture(frame) => {
+                    if let Some(old) = chosen.replace(frame) {
+                        self.recycle(old);
+                        self.skipped += 1;
+                    }
+                }
+                terminal => {
+                    if chosen.is_some() {
+                        self.pending = Some(terminal);
+                        ctx.request_repaint();
+                        break;
+                    }
+                    return match terminal {
+                        Packet::End(t) => Presentation::Finished(t),
+                        Packet::Failed(e) => Presentation::Failed(e),
+                        _ => unreachable!(),
+                    };
+                }
+            }
+        }
+        if let Some(frame) = chosen {
+            self.shown += 1;
+            if self.pending.is_none() {
                 ctx.request_repaint();
             }
-            None => {
-                let _ = events.send(PreviewEvent::PlaybackFinished);
-                ctx.request_repaint();
-                return;
-            }
+            Presentation::Picture(frame)
+        } else {
+            Presentation::Wait
         }
     }
 }
@@ -404,6 +571,98 @@ mod tests {
 
     const FPS30: FrameRate = FrameRate { num: 30, den: 1 };
 
+    #[test]
+    fn scheduler_holds_early_frames_skips_late_and_waits_for_end() {
+        let (tx, frames) = mpsc::sync_channel(AHEAD);
+        let (recycle, pool) = mpsc::sync_channel(AHEAD);
+        let now = Instant::now();
+        let mut run = Playback {
+            cancel: DecodeCancel::default(),
+            frames,
+            recycle,
+            pending: None,
+            anchor: None,
+            started: now,
+            shown: 0,
+            skipped: 0,
+        };
+        let ctx = egui::Context::default();
+        for i in 0..4 {
+            tx.send(Packet::Picture(Frame {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+                time: FPS30.time_of_frame(i),
+            }))
+            .unwrap();
+        }
+        let end = FPS30.time_of_frame(4);
+        tx.send(Packet::End(end)).unwrap();
+        assert!(matches!(run.poll(&ctx,None,now),Presentation::Picture(f) if f.time==Time::ZERO));
+        assert!(matches!(
+            run.poll(&ctx, None, now + Duration::from_millis(15)),
+            Presentation::Wait
+        ));
+        assert!(
+            matches!(run.poll(&ctx,Some(Time(72000)),now),Presentation::Picture(f) if f.time==FPS30.time_of_frame(2))
+        );
+        assert_eq!(run.skipped, 1);
+        assert_eq!(pool.try_recv().unwrap().len(), 4);
+        assert!(
+            matches!(run.poll(&ctx,None,now+Duration::from_millis(30)),Presentation::Picture(f) if f.time==FPS30.time_of_frame(3))
+        );
+        assert!(
+            matches!(run.poll(&ctx,None,now+Duration::from_millis(62)),Presentation::Finished(t) if t==end)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and video fixtures"]
+    fn playback_trims_crosses_gap_and_switches_sources() {
+        use cf_core::media::{discover, probe};
+        let install = Arc::new(discover(None).unwrap().0);
+        let span = |name: &str, start, end| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/media")
+                .join(name);
+            let info = Arc::new(probe::probe(&install, &path).unwrap());
+            Span {
+                path,
+                info,
+                start: Time(start),
+                end: Time(end),
+                source_in: Time(300000),
+            }
+        };
+        let spans = vec![
+            span("sample_h264.mp4", 0, 100000),
+            span("sample_noaudio.webm", 200000, 300000),
+        ];
+        let mut worker = PreviewWorker::spawn(egui::Context::default());
+        let run = worker.play(install, spans, Time::ZERO, 360);
+        let mut times = vec![];
+        loop {
+            match run.frames.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Packet::Picture(f) => {
+                    if times.is_empty() {
+                        eprintln!("first decoded frame {:?}", run.started.elapsed());
+                    }
+                    assert_eq!(f.width == 2, f.time == Time(100000));
+                    times.push(f.time.micros());
+                    run.recycle(f);
+                }
+                Packet::End(t) => {
+                    assert_eq!(t, Time(300000));
+                    break;
+                }
+                Packet::Failed(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(&times[..5], &[0, 33333, 66666, 100000, 200000]);
+        assert!(times.windows(2).all(|p| p[0] < p[1]));
+        assert!(times.last().unwrap() < &300000);
+    }
+
     /// Drives a real worker: a burst of seeks must be coalesced to the newest,
     /// so scrubbing never waits behind decodes the user has moved past.
     #[test]
@@ -417,7 +676,7 @@ mod tests {
         let install = Arc::new(install);
         let info = Arc::new(probe::probe(&install, &fixture).expect("probe"));
 
-        let worker = PreviewWorker::spawn(egui::Context::default());
+        let mut worker = PreviewWorker::spawn(egui::Context::default());
         worker.send(PreviewRequest::Source {
             id: SourceId(1),
             install,

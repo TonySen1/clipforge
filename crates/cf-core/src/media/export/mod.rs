@@ -35,6 +35,7 @@ use std::path::Path;
 /// Why an export cannot run. Shared by both modes so the UI has one match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExportBlocker {
+    KeyframesPending,
     /// The keyframe index never loaded, so lossless cut points are unknown.
     KeyframesUnavailable,
     /// Snapping collapsed the range to nothing.
@@ -60,6 +61,7 @@ pub enum ExportBlocker {
 impl ExportBlocker {
     pub fn i18n_key(&self) -> &'static str {
         match self {
+            Self::KeyframesPending => "export.blocker.indexing",
             Self::KeyframesUnavailable => "export.blocker.keyframes",
             Self::EmptyRange => "export.blocker.empty_range",
             Self::OutputIsInput => "export.blocker.output_is_input",

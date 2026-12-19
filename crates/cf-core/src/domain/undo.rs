@@ -45,6 +45,14 @@ impl History {
         }
     }
 
+    /// Enrich existing snapshots without recording a new edit.
+    pub fn snapshots_mut(&mut self) -> impl Iterator<Item = &mut Project> {
+        self.done
+            .iter_mut()
+            .chain(&mut self.undone)
+            .flat_map(|entry| [&mut entry.before, &mut entry.after])
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.done.is_empty()
     }

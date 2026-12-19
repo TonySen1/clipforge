@@ -15,7 +15,7 @@
 //! blurry when scaled up.
 
 use crate::error::CoreError;
-use crate::media::ffmpeg::{hidden_command, FfmpegInstall};
+use crate::media::ffmpeg::{analysis_command, FfmpegInstall};
 use crate::media::preview::{preview_size, video_filter, Frame};
 use crate::media::probe::MediaInfo;
 use crate::time::Time;
@@ -47,6 +47,7 @@ const STRIP_MIN_FPS: f64 = 0.05;
 /// Sampled frames for one source, ordered by time.
 #[derive(Clone, Debug, Default)]
 pub struct KeyframeStrip {
+    backend: &'static str,
     times: Vec<Time>,
     /// JPEG bytes, same length as `times`.
     images: Vec<Vec<u8>>,
@@ -55,6 +56,9 @@ pub struct KeyframeStrip {
 }
 
 impl KeyframeStrip {
+    pub fn backend(&self) -> &'static str {
+        self.backend
+    }
     pub fn is_empty(&self) -> bool {
         self.images.is_empty()
     }
@@ -118,6 +122,7 @@ impl KeyframeStrip {
         times.truncate(len);
         images.truncate(len);
         Self {
+            backend: "memory",
             times,
             images,
             width,
@@ -162,6 +167,18 @@ pub fn build(
     max_edge: u32,
     budget: usize,
 ) -> Result<KeyframeStrip, CoreError> {
+    build_while(install, path, info, max_edge, budget, || true)
+}
+
+/// Stop reading when the project and its undo history release the source.
+pub fn build_while(
+    install: &FfmpegInstall,
+    path: &Path,
+    info: &MediaInfo,
+    max_edge: u32,
+    budget: usize,
+    needed: impl Fn() -> bool,
+) -> Result<KeyframeStrip, CoreError> {
     let duration_secs = info.duration.as_secs_f64();
     if duration_secs <= 0.0 {
         return Ok(KeyframeStrip::default());
@@ -173,21 +190,87 @@ pub fn build(
     }
 
     let rate = sample_rate(duration_secs);
-    let filter = format!("fps={rate:.3},{}", video_filter(info, size));
+    let software = format!("fps={rate:.3},{}", video_filter(info, size));
+    let (encoded, backend) = if let Some(format) = cuda_format(info) {
+        // Drop unsampled frames on the device, then download only the samples.
+        let filter = format!(
+            "fps={rate:.3},hwdownload,format={format},{}",
+            video_filter(info, size)
+        );
+        match encode(install, path, &filter, budget, true, &needed) {
+            Ok(bytes) if !bytes.is_empty() => (bytes, "cuda"),
+            _ => (
+                encode(install, path, &software, budget, false, &needed)?,
+                "software_fallback",
+            ),
+        }
+    } else {
+        (
+            encode(install, path, &software, budget, false, &needed)?,
+            "software",
+        )
+    };
+    let mut strip = collect_strip(&encoded, rate, budget, size);
+    strip.backend = backend;
+    Ok(strip)
+}
 
-    let mut child = hidden_command(&install.ffmpeg)
-        .args(["-v", "error", "-nostdin", "-i"])
+fn cuda_format(info: &MediaInfo) -> Option<&'static str> {
+    let video = &info.video;
+    if info.duration.as_secs_f64() < 30.
+        || video.rotation != 0
+        || !matches!(video.codec.as_str(), "h264" | "hevc" | "av1" | "vp9")
+    {
+        return None;
+    }
+    match video.pix_fmt.as_deref() {
+        Some("yuv420p") => Some("nv12"),
+        Some("yuv420p10le") if video.codec != "h264" => Some("p010le"),
+        _ => None,
+    }
+}
+
+fn encode(
+    install: &FfmpegInstall,
+    path: &Path,
+    filter: &str,
+    budget: usize,
+    cuda: bool,
+    needed: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, CoreError> {
+    if !needed() {
+        return Ok(Vec::new());
+    }
+    let mut cmd = analysis_command(&install.ffmpeg);
+    cmd.args(["-v", "error", "-nostdin", "-filter_threads", "1"]);
+    if cuda {
+        cmd.args([
+            "-hwaccel",
+            "cuda",
+            "-hwaccel_output_format",
+            "cuda",
+            "-threads",
+            "1",
+            "-xerror",
+        ]);
+    } else {
+        cmd.args(["-threads", "3"]);
+    }
+    let mut child = cmd
+        .arg("-i")
         .arg(path)
         .args([
             "-an",
             "-sn",
             "-dn",
             "-vf",
-            &filter,
+            filter,
             "-f",
             "image2pipe",
             "-c:v",
             "mjpeg",
+            "-threads",
+            "1",
             // q=3 is visually clean for a full-size frame and still compresses
             // to ~34 KB at 720p.
             "-q:v",
@@ -217,8 +300,12 @@ pub fn build(
         match stdout.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                if !needed() {
+                    crate::media::preview::terminate(&mut child);
+                    return Ok(Vec::new());
+                }
                 encoded.extend_from_slice(&chunk[..n]);
-                if encoded.len() > budget * 2 {
+                if encoded.len() > budget.saturating_mul(2) {
                     break;
                 }
             }
@@ -227,11 +314,26 @@ pub fn build(
         }
     }
     drop(stdout);
-    let _ = child.wait();
+    let capped = encoded.len() > budget.saturating_mul(2);
+    if capped {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    if cuda && !capped && !status.is_ok_and(|s| s.success()) {
+        return Ok(Vec::new());
+    }
+    Ok(encoded)
+}
 
-    let images = split_jpegs(&encoded);
+fn collect_strip(
+    encoded: &[u8],
+    rate: f64,
+    budget: usize,
+    size: crate::media::PreviewSize,
+) -> KeyframeStrip {
+    let images = split_jpegs(encoded);
     if images.is_empty() {
-        return Ok(KeyframeStrip::default());
+        return KeyframeStrip::default();
     }
 
     let count = images.len();
@@ -249,12 +351,13 @@ pub fn build(
         kept.push(image);
     }
 
-    Ok(KeyframeStrip {
+    KeyframeStrip {
+        backend: "",
         times,
         images: kept,
         width: size.width,
         height: size.height,
-    })
+    }
 }
 
 /// Splits a concatenated MJPEG stream into individual JPEGs.
@@ -283,6 +386,26 @@ fn split_jpegs(bytes: &[u8]) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acceleration_is_limited_to_supported_long_clips() {
+        let mut info = crate::media::probe::parse(
+            Path::new("test.mp4"),
+            include_bytes!("../../../../tests/fixtures/ffprobe/sample_h264.json"),
+        )
+        .unwrap();
+        info.duration = Time::from_secs(4.);
+        assert_eq!(cuda_format(&info), None);
+        info.duration = Time::from_secs(60.);
+        assert_eq!(cuda_format(&info), Some("nv12"));
+        info.video.rotation = 90;
+        assert_eq!(cuda_format(&info), None);
+        info.video.rotation = 0;
+        info.video.pix_fmt = Some("yuv420p10le".into());
+        assert_eq!(cuda_format(&info), None);
+        info.video.codec = "hevc".into();
+        assert_eq!(cuda_format(&info), Some("p010le"));
+    }
 
     fn sample(time_secs: f64) -> (Time, Vec<u8>) {
         // Any bytes work for the indexing tests; decoding is not exercised.

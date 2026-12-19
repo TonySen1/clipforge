@@ -118,6 +118,7 @@ pub struct ClipForgeApp {
     /// Last observed `pixels_per_point`, used to resync `MinInnerSize` after
     /// monitor DPI or zoom changes.
     last_pixels_per_point: Option<f32>,
+    last_client_size: Option<egui::Vec2>,
 
     // --- P1: media ------------------------------------------------------
     importer: ImportWorker,
@@ -133,35 +134,28 @@ pub struct ClipForgeApp {
     timeline_view: cf_ui::widgets::timeline_view::TimelineView,
     /// Names of files currently being probed, shown as a loading hint.
     pending_imports: Vec<String>,
+    import_frame: Option<(crate::import::Timing, Instant)>,
 
     // --- P2: preview ----------------------------------------------------
     preview: PreviewWorker,
     /// Current frame texture. Recreated when the frame size changes.
     frame_texture: Option<TextureHandle>,
     frame_aspect: f32,
-    /// Sample to paint on the next repaint, set when a scrub begins.
-    /// Applied at the top of the frame so the texture is never touched from
-    /// outside egui's update cycle.
-    pending_strip_frame: Option<cf_core::media::Frame>,
-    /// Decoded strip samples, so dragging back over the same spot does not
-    /// decode the JPEG again. Eight full-size frames is ~16 MB.
-    strip_cache: std::collections::HashMap<(cf_core::SourceId, usize), cf_core::media::Frame>,
-    strip_cache_order: std::collections::VecDeque<(cf_core::SourceId, usize)>,
+    samples: crate::preview::Samples,
     /// Bumped on every request so stale frames can be dropped.
     preview_generation: u64,
     /// Generation the UI is currently waiting for; `None` means idle.
     awaiting: Option<u64>,
     /// True while the transport is in playback (not scrubbing).
     playing_preview: bool,
-    /// Timeline position playback started from, so incoming source-time
-    /// frames can be mapped back onto the timeline.
-    playback_timeline_origin: cf_core::Time,
-    playback_source_origin: cf_core::Time,
+    playback: Option<crate::preview::Playback>,
+    deferred_seek: Option<(Instant, PreviewRequest)>,
+    strip_texture: Option<TextureHandle>,
+    shown_strip: Option<(cf_core::SourceId, usize)>,
     /// Auto-scroll the timeline so the playhead stays visible.
     follow_playhead: bool,
-    /// Set when the timeline should refit on the next draw, once the real
-    /// viewport width is known.
-    fit_timeline_pending: bool,
+    /// Follow sequence length and panel width until the user zooms manually.
+    fit_timeline: bool,
 
     // --- P4: editing ----------------------------------------------------
     history: History,
@@ -184,6 +178,7 @@ pub struct ClipForgeApp {
     /// End of the timeline span audio has been queued or requested for.
     /// Prefetch continues from here, keeping chunks contiguous.
     audio_ahead_until: Option<cf_core::Time>,
+    audio_pending: bool,
     /// Source the queued audio was decoded from, so resuming after an edit
     /// cannot play PCM belonging to a different file.
     audio_source: Option<cf_core::SourceId>,
@@ -231,9 +226,6 @@ pub struct ClipForgeApp {
 const AUDIO_CHUNK: cf_core::Time = cf_core::Time(20_000_000);
 /// Decode the next chunk when this much audio is left.
 const AUDIO_PREFETCH: cf_core::Time = cf_core::Time(5_000_000);
-/// Fallback step when the playhead sits in a gap, so prefetch does not spin.
-const AUDIO_GAP_PROBE: cf_core::Time = cf_core::Time(250_000);
-
 impl ClipForgeApp {
     pub fn new(cc: &CreationContext<'_>) -> Self {
         crate::win_dpi::install(cc, crate::win_dpi::MIN_WINDOW_SIZE);
@@ -272,6 +264,7 @@ impl ClipForgeApp {
             system_dark: theme::resolve_dark(ThemeMode::System),
             last_theme_check: Instant::now(),
             last_pixels_per_point: None,
+            last_client_size: None,
 
             importer: ImportWorker::spawn(ctx.clone()),
             engine: None,
@@ -281,20 +274,21 @@ impl ClipForgeApp {
             preview_source: None,
             timeline_view: cf_ui::widgets::timeline_view::TimelineView::default(),
             pending_imports: Vec::new(),
+            import_frame: None,
 
             preview: PreviewWorker::spawn(ctx.clone()),
             frame_texture: None,
             frame_aspect: 16.0 / 9.0,
-            pending_strip_frame: None,
-            strip_cache: std::collections::HashMap::new(),
-            strip_cache_order: std::collections::VecDeque::new(),
+            samples: crate::preview::Samples::spawn(ctx.clone()),
             preview_generation: 0,
             awaiting: None,
             playing_preview: false,
-            playback_timeline_origin: cf_core::Time::ZERO,
-            playback_source_origin: cf_core::Time::ZERO,
+            playback: None,
+            deferred_seek: None,
+            strip_texture: None,
+            shown_strip: None,
             follow_playhead: true,
-            fit_timeline_pending: false,
+            fit_timeline: true,
 
             history: History::default(),
             drag: None,
@@ -306,6 +300,7 @@ impl ClipForgeApp {
             volume: 0.8,
             audio_generation: 0,
             audio_ahead_until: None,
+            audio_pending: false,
             audio_source: None,
             playback_frame_shown: false,
 
@@ -539,7 +534,14 @@ impl ClipForgeApp {
 
         let mut pick_requested = false;
         ui.allocate_ui(egui::vec2(ui.available_width(), preview_h), |ui| {
-            match (&self.frame_texture, has_clips) {
+            match (
+                if self.shown_strip.is_some() {
+                    self.strip_texture.as_ref()
+                } else {
+                    self.frame_texture.as_ref()
+                },
+                has_clips,
+            ) {
                 (Some(texture), _) => {
                     widgets::preview::preview_frame(ui, &p, texture, self.frame_aspect);
                 }
@@ -599,12 +601,18 @@ impl ClipForgeApp {
     /// it made the preview flash "no video imported" for a frame or two, which
     /// reads like the project was lost.
     fn change_preview_quality(&mut self) {
+        let resume = self.playing_preview;
         // Force the worker to re-point at the source with the new size cap.
         self.preview_source = None;
         // Cached frames were decoded at the previous scale; drop them so the
         // new size is not silently mixed with old pixels.
         self.preview.send(PreviewRequest::ClearCache);
-        self.request_seek(false);
+        if resume {
+            self.pause_transport();
+            self.start_playback();
+        } else {
+            self.request_seek(false);
+        }
     }
 
     /// Long-edge cap for preview decoding at the selected quality.
@@ -638,12 +646,21 @@ impl ClipForgeApp {
     /// Crossing a clip boundary repoints the worker at a different source, so
     /// one function covers gaps, clip edges and source switches.
     fn request_seek(&mut self, precise: bool) {
+        self.seek_frame(precise, false);
+    }
+    fn seek_frame(&mut self, precise: bool, dragging: bool) {
+        self.pause_transport();
+        self.finish_import_frame("superseded");
+        let previous = self.deferred_seek.take();
         let Some(engine) = &self.engine else {
             return;
         };
 
         let Some((source_id, source_time)) = self.media_at(self.project.playhead) else {
-            // The playhead is in a gap; nothing to decode.
+            self.samples.clear();
+            self.preview.send(PreviewRequest::Stop);
+            self.shown_strip = None;
+            self.frame_texture = None;
             self.awaiting = None;
             return;
         };
@@ -665,69 +682,101 @@ impl ClipForgeApp {
             // and blanking it here made the preview flash its empty state.
         }
 
-        // Show the nearest sample into the texture *here*, not through the
-        // worker: the worker decodes serially, so a queued request would only
-        // be answered after the previous decode finished. Doing it in the app
-        // makes the picture track the pointer at frame rate; the sharp frame
-        // lands later and replaces it.
-        if !precise {
-            if let Some(frame) = self.strip_frame(source_id, source_time) {
-                self.pending_strip_frame = Some(frame);
-            }
+        let sampled = !precise
+            && source
+                .thumbs
+                .as_ref()
+                .is_some_and(|strip| self.samples.request(source_id, strip.clone(), source_time));
+        if !sampled {
+            self.samples.clear();
         }
-
         self.preview_generation += 1;
         let generation = self.preview_generation;
-        self.awaiting = Some(generation);
-        self.preview.send(PreviewRequest::Seek {
+        let request = PreviewRequest::Seek {
             generation,
             time: source_time,
             precise,
-        });
+        };
+        if dragging {
+            // Without a strip, throttle instead of endlessly postponing feedback.
+            let now = Instant::now();
+            let deadline = if sampled {
+                self.awaiting = None;
+                self.preview.send(PreviewRequest::Stop);
+                now + Duration::from_millis(90)
+            } else {
+                previous.map_or(now + Duration::from_millis(120), |(at, _)| at)
+            };
+            self.deferred_seek = Some((deadline, request));
+            self.preview
+                .wake_after(deadline.saturating_duration_since(now));
+        } else {
+            self.awaiting = Some(generation);
+            self.preview.send(request);
+        }
     }
 
     fn start_playback(&mut self) {
-        let Some((source_id, source_time)) = self.media_at(self.project.playhead) else {
-            return;
-        };
+        use crate::preview::Span;
         if self.project.playhead >= self.duration() {
             self.project.set_playhead(cf_core::Time::ZERO);
-            return self.start_playback();
         }
-
-        if self.preview_source != Some(source_id) {
-            if let (Some(engine), Some(source)) = (&self.engine, self.project.source(source_id)) {
-                self.preview.send(PreviewRequest::Source {
-                    id: source.id,
-                    install: engine.install.clone(),
-                    path: source.path().clone(),
-                    info: source.info.clone(),
-                    max_edge: self.preview_max_edge(),
-                });
-                self.preview_source = Some(source_id);
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let Some(track) = self.project.video_track() else {
+            return;
+        };
+        let from = self.project.playhead;
+        let mut spans: Vec<Span> = Vec::new();
+        for clip in &track.clips {
+            let start = clip.timeline_start.max(from);
+            if clip.timeline_end() <= start {
+                continue;
             }
+            let Some(source) = self.project.source(clip.source_id) else {
+                continue;
+            };
+            let source_in = clip.source_time_at(start);
+            if let Some(prev) = spans.last_mut() {
+                if prev.end == start
+                    && prev.path == *source.path()
+                    && prev
+                        .source_in
+                        .saturating_add(start.saturating_sub(prev.start))
+                        == source_in
+                {
+                    prev.end = clip.timeline_end();
+                    continue;
+                }
+            }
+            spans.push(Span {
+                path: source.path().clone(),
+                info: source.info.clone(),
+                start,
+                end: clip.timeline_end(),
+                source_in,
+            });
         }
-
-        self.preview_generation += 1;
-        let generation = self.preview_generation;
-        self.awaiting = Some(generation);
+        if spans.is_empty() {
+            return;
+        }
+        self.deferred_seek = None;
+        self.samples.clear();
+        self.awaiting = None;
+        let install = engine.install.clone();
+        self.finish_import_frame("superseded");
         self.playing_preview = true;
-        self.playback_timeline_origin = self.project.playhead;
-        self.playback_source_origin = source_time;
-        self.preview.send(PreviewRequest::Play {
-            generation,
-            from: source_time,
-        });
-
-        // Audio never blocks this call: the first chunk is decoded on a worker
-        // thread and starts only once the first frame is on screen, so sound
-        // cannot run ahead of the picture after a seek.
-        self.begin_audio_from(self.project.playhead);
+        self.playback = Some(
+            self.preview
+                .play(install, spans, from, self.preview_max_edge()),
+        );
+        self.begin_audio_from(from);
     }
 
-    /// Drops queued audio and ignores any decode still in flight.
     fn reset_audio(&mut self) {
         self.audio_generation += 1;
+        self.audio_pending = false;
         self.audio.clear();
         self.audio_ahead_until = None;
         self.audio_source = None;
@@ -743,6 +792,7 @@ impl ClipForgeApp {
         let reusable = self.audio.covers(at) && self.audio_source == expected;
         if !reusable {
             self.audio_generation += 1;
+            self.audio_pending = false;
             self.audio.clear();
             self.audio_ahead_until = None;
             self.audio_source = None;
@@ -756,10 +806,13 @@ impl ClipForgeApp {
     /// Chunks are contiguous: each one starts where the previous ended, so the
     /// callback can cross a boundary with a plain `pop_front`.
     fn ensure_audio_ahead(&mut self) {
-        if !self.playing_preview || self.muted {
+        if !self.playing_preview || self.muted || !self.audio.is_available() {
             return;
         }
         let playhead = self.project.playhead;
+        if self.audio_pending || !self.audio.has_room() {
+            return;
+        }
         let ahead = self.audio_ahead_until.unwrap_or(cf_core::Time::ZERO);
         if ahead.saturating_sub(playhead) > AUDIO_PREFETCH {
             return;
@@ -790,7 +843,7 @@ impl ClipForgeApp {
                     .map(|clip| clip.timeline_start)
             });
             self.audio_ahead_until = Some(match next {
-                Some(start) => start.max(from.saturating_add(AUDIO_GAP_PROBE)),
+                Some(start) => start,
                 None => cf_core::Time::MAX,
             });
             return;
@@ -804,6 +857,7 @@ impl ClipForgeApp {
             return;
         }
 
+        self.audio_pending = true;
         self.audio_worker.request(crate::audio::AudioDecodeJob {
             generation: self.audio_generation,
             install: engine.install.clone(),
@@ -824,9 +878,9 @@ impl ClipForgeApp {
             if decoded.generation != self.audio_generation {
                 continue;
             }
+            self.audio_pending = false;
             if let Some(detail) = decoded.failed {
                 log::warn!("audio decode failed: {detail}");
-                self.audio.clear();
                 continue;
             }
             if decoded.buffer.is_empty() {
@@ -852,7 +906,11 @@ impl ClipForgeApp {
     /// starting later would leave it behind, so this is called on every
     /// playback frame and is a no-op once the clock is running.
     fn maybe_start_audio(&mut self) {
-        if !self.playing_preview || self.muted || !self.playback_frame_shown {
+        if !self.playing_preview
+            || self.muted
+            || !self.audio.is_available()
+            || !self.playback_frame_shown
+        {
             return;
         }
         if self.audio.is_playing() {
@@ -870,156 +928,130 @@ impl ClipForgeApp {
         self.audio.play_from(playhead);
     }
 
-    fn stop_playback(&mut self) {
+    fn pause_transport(&mut self) {
         if !self.playing_preview {
             return;
         }
         self.playing_preview = false;
+        self.playback = None;
         self.playback_frame_shown = false;
         self.audio.stop();
-        self.preview.send(PreviewRequest::Stop);
-        // Re-seek so the frame matches the playhead, which playback may have
-        // overshot by up to one frame.
-        self.request_seek(false);
     }
 
-    /// Drains preview events and uploads the newest frame.
-    fn poll_preview(&mut self, ctx: &egui::Context) {
-        let drained = self.preview.drain();
+    fn stop_playback(&mut self) {
+        if self.playing_preview {
+            self.pause_transport();
+            self.request_seek(false);
+        }
+    }
 
+    fn finish_import_frame(&mut self, stage: &str) {
+        if let Some((timing, started)) = self.import_frame.take() {
+            timing.mark(stage, started);
+        }
+    }
+
+    fn poll_preview(&mut self, ctx: &egui::Context) {
+        use crate::preview::Presentation;
+        if let Some((deadline, _)) = &self.deferred_seek {
+            let delay = deadline.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                if let Some((_, req)) = self.deferred_seek.take() {
+                    self.awaiting = Some(self.preview_generation);
+                    self.preview.send(req);
+                }
+            } else {
+                ctx.request_repaint_after(delay);
+            }
+        }
+        let drained = self.preview.drain();
         for (generation, detail) in drained.failures {
             if self.awaiting == Some(generation) {
+                self.finish_import_frame("frame_failed");
                 log::warn!("preview decode failed: {detail}");
                 self.awaiting = None;
             }
         }
-
-        if drained.finished {
-            self.playing_preview = false;
-            self.playback_frame_shown = false;
-            self.audio.stop();
-            self.project.set_playhead(self.duration());
-        }
-
-        let Some(incoming) = drained.newest_frame else {
-            return;
-        };
-        let crate::preview::IncomingFrame {
-            generation,
-            frame,
-            size,
-            playing,
-        } = incoming;
-
-        // Drop frames from superseded requests.
-        match self.awaiting {
-            Some(awaiting) if generation != awaiting => return,
-            None if !playing => return,
-            _ => {}
-        }
-
-        self.awaiting = None;
-
-        if playing {
-            // The picture is on screen from here on; audio may start.
-            self.playback_frame_shown = true;
-
-            // Audio is the master clock while it is actually running: a sound
-            // card cannot drift, whereas `-re` is only accurate to a frame.
-            // Before the first chunk lands (and when muted) the decoder's own
-            // timestamps drive the playhead instead.
-            let position = if self.muted || !self.audio.is_playing() {
-                None
-            } else {
+        let frame = if let Some(run) = self.playback.as_mut() {
+            let audio = if !self.muted && self.audio.is_playing() {
                 self.audio.position()
+            } else {
+                None
             };
-
-            let next = match position {
-                Some(audio_pos) => audio_pos,
-                None => {
-                    let elapsed = frame.time.saturating_sub(self.playback_source_origin);
-                    self.playback_timeline_origin.saturating_add(elapsed)
+            match run.poll(ctx, audio, Instant::now()) {
+                Presentation::Wait => {
+                    if let Some(at) = run.position(Instant::now()) {
+                        self.project.set_playhead(at);
+                        self.ensure_audio_ahead();
+                        self.maybe_start_audio();
+                    }
+                    return;
                 }
-            };
-
-            self.project.set_playhead(next);
-            self.follow_playhead = true;
-
-            // Start sound at the picture's position once both exist, then keep
-            // a chunk of lookahead queued across clip boundaries.
-            self.maybe_start_audio();
-            self.ensure_audio_ahead();
-        }
-
-        self.frame_aspect = if frame.height > 0 {
-            frame.width as f32 / frame.height as f32
+                Presentation::Finished(end) => {
+                    self.pause_transport();
+                    self.project.set_playhead(end);
+                    return;
+                }
+                Presentation::Failed(e) => {
+                    self.pause_transport();
+                    log::warn!("playback failed: {e}");
+                    return;
+                }
+                Presentation::Picture(frame) => {
+                    self.playback_frame_shown = true;
+                    self.project.set_playhead(audio.unwrap_or(frame.time));
+                    self.follow_playhead = true;
+                    self.maybe_start_audio();
+                    self.ensure_audio_ahead();
+                    frame
+                }
+            }
         } else {
-            16.0 / 9.0
-        };
-
-        // Guard against a frame whose pixel buffer does not match the size
-        // reported for it: uploading that would paint garbage.
-        let expected = size.width as usize * size.height as usize * 4;
-        if frame.rgba.len() != expected {
-            log::warn!(
-                "dropping frame with {} bytes, expected {} for {}x{}",
-                frame.rgba.len(),
-                expected,
-                size.width,
-                size.height
-            );
-            return;
-        }
-
-        self.upload_frame(ctx, &frame.rgba, size.width as usize, size.height as usize);
-
-        if playing {
-            // `-re` paces frames; keep draining without waiting for input.
-            ctx.request_repaint();
-        }
-    }
-
-    /// Decodes the strip sample covering `time`, caching the last few.
-    ///
-    /// Returns `None` when the source has no strip yet, which is the case for
-    /// the first moments after import.
-    fn strip_frame(
-        &mut self,
-        source_id: cf_core::SourceId,
-        time: cf_core::Time,
-    ) -> Option<cf_core::media::Frame> {
-        let (index, frame) = {
-            let strip = self.project.source(source_id)?.thumbs()?;
-            let index = strip.index_at_or_before(time)?;
-            if let Some(frame) = self.strip_cache.get(&(source_id, index)) {
-                return Some(frame.clone());
+            let Some(incoming) = drained.newest_frame else {
+                return;
+            };
+            if self.awaiting != Some(incoming.generation) {
+                return;
             }
-            (index, strip.decode(index).ok()?)
-        };
-
-        const CACHE_LIMIT: usize = 8;
-        let key = (source_id, index);
-        while self.strip_cache_order.len() >= CACHE_LIMIT {
-            if let Some(oldest) = self.strip_cache_order.pop_front() {
-                self.strip_cache.remove(&oldest);
+            self.awaiting = None;
+            if incoming.size.frame_bytes() != incoming.frame.rgba.len() {
+                return;
             }
+            incoming.frame
+        };
+        self.samples.clear();
+        self.shown_strip = None;
+        self.frame_aspect = frame.width as f32 / frame.height as f32;
+        Self::upload_frame(
+            &mut self.frame_texture,
+            ctx,
+            &frame.rgba,
+            frame.width as usize,
+            frame.height as usize,
+        );
+        self.finish_import_frame("first_frame");
+        if let Some(run) = &self.playback {
+            run.recycle(frame);
         }
-        self.strip_cache.insert(key, frame.clone());
-        self.strip_cache_order.push_back(key);
-        Some(frame)
     }
 
     /// Uploads RGBA pixels into the preview texture, resizing it if needed.
-    fn upload_frame(&mut self, ctx: &egui::Context, rgba: &[u8], width: usize, height: usize) {
+    fn upload_frame(
+        target: &mut Option<TextureHandle>,
+        ctx: &egui::Context,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+    ) {
         let image = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba);
         let wanted = [width, height];
 
-        match &mut self.frame_texture {
+        match target {
             Some(texture) if texture.size() == wanted => {
                 texture.set(image, egui::TextureOptions::LINEAR);
             }
             _ => {
-                self.frame_texture =
+                *target =
                     Some(ctx.load_texture("clipforge_frame", image, egui::TextureOptions::LINEAR));
             }
         }
@@ -1137,6 +1169,15 @@ impl ClipForgeApp {
                     return;
                 }
 
+                if real.iter().any(|segment| {
+                    project
+                        .source(segment.source_id)
+                        .is_some_and(|s| s.keyframes.is_pending())
+                }) {
+                    self.export_blocker =
+                        Some(cf_core::media::export::ExportBlocker::KeyframesPending);
+                    return;
+                }
                 // Keyframes decide the real cut points; without them a lossless
                 // export cannot be planned at all.
                 if real.iter().any(|segment| {
@@ -1508,17 +1549,11 @@ impl ClipForgeApp {
         let p = self.palette;
         let content_end = self.duration().max(cf_core::Time::from_secs(1.0));
 
-        // The first draw after an import needs the real viewport width before
-        // fitting; `timeline` overwrites `view.width` with it, so fit after
-        // the first pass by remembering the width it reported.
         let mut view = self.timeline_view;
-        // `timeline` reports the track-area width it actually used; fitting
-        // needs that number, so the first frame after an import only records
-        // the width and the next one fits.
-        if self.fit_timeline_pending && view.width > 1.0 {
-            view.fit(content_end);
-            self.timeline_view = view;
-            self.fit_timeline_pending = false;
+        let width = ui.available_width() - cf_ui::widgets::timeline_view::TRACK_HEAD_WIDTH;
+        // Keep pointer-to-time mapping stable throughout a trim.
+        if self.drag.is_none() {
+            view.layout(width, content_end, self.fit_timeline);
         }
 
         // Keep the playhead visible while playing.
@@ -1531,6 +1566,7 @@ impl ClipForgeApp {
             }
         }
 
+        self.timeline_view = view;
         let input = TimelineInput {
             view: &view,
             project: &self.project,
@@ -1560,11 +1596,15 @@ impl ClipForgeApp {
         for action in actions {
             match action {
                 TimelineAction::Seek { time, precise } => {
-                    self.stop_playback();
+                    // A held pointer emits Seek every repaint, even at rest.
+                    if self.scrubbing && !precise && time == self.project.playhead {
+                        continue;
+                    }
+                    self.pause_transport();
                     self.project.set_playhead(time);
                     // Invalidate the queued audio: it belongs to the old spot.
                     self.reset_audio();
-                    self.request_seek(precise);
+                    self.seek_frame(precise, !precise);
                     // `precise` marks the release, which ends the scrub.
                     self.scrubbing = !precise;
                 }
@@ -1586,10 +1626,15 @@ impl ClipForgeApp {
                 TimelineAction::Zoom { anchor_x, factor } => {
                     let mut view = self.timeline_view;
                     view.zoom_at(anchor_x, factor, content_end);
+                    self.fit_timeline = view.is_fitted(content_end);
+                    self.follow_playhead = false;
+                    ui.ctx().request_repaint();
                     self.timeline_view = view;
                 }
                 TimelineAction::Fit => {
                     let mut view = self.timeline_view;
+                    self.fit_timeline = true;
+                    ui.ctx().request_repaint();
                     view.fit(content_end);
                     self.timeline_view = view;
                     self.follow_playhead = false;
@@ -1820,6 +1865,11 @@ impl ClipForgeApp {
 
         use egui::{Key, Modifiers};
 
+        if !self.export_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backslash)) {
+            self.fit_timeline = true;
+            self.follow_playhead = false;
+        }
+
         // `consume_key` matches the exact modifier set, so Ctrl+Shift+Z cannot
         // be swallowed by the Ctrl+Z branch and vice versa.
         let (space, split, delete, undo, redo, merge, left, right, jump_start, jump_end) = ctx
@@ -1952,21 +2002,22 @@ impl ClipForgeApp {
         self.drag_before = None;
         self.scrubbing = false;
         self.timeline_view = Default::default();
-        self.fit_timeline_pending = false;
+        self.fit_timeline = true;
         self.follow_playhead = true;
 
         // A fresh channel discards late playback frames and EOF events.
         self.preview.send(PreviewRequest::Shutdown);
+        self.finish_import_frame("superseded");
         self.preview = PreviewWorker::spawn(ctx.clone());
         self.preview_source = None;
         self.awaiting = None;
         self.frame_texture = None;
         self.frame_aspect = 16.0 / 9.0;
-        self.pending_strip_frame = None;
-        self.strip_cache.clear();
-        self.strip_cache_order.clear();
-        self.playback_timeline_origin = cf_core::Time::ZERO;
-        self.playback_source_origin = cf_core::Time::ZERO;
+        self.samples = crate::preview::Samples::spawn(ctx.clone());
+        self.pause_transport();
+        self.deferred_seek = None;
+        self.strip_texture = None;
+        self.shown_strip = None;
 
         self.export_output = None;
         self.export_output_text.clear();
@@ -2125,13 +2176,10 @@ impl ClipForgeApp {
             TransportAction::MuteToggle => {
                 self.muted = !self.muted;
                 self.audio.set_muted(self.muted);
-                if !self.muted && self.playing_preview {
-                    // Unmuting mid-playback: start from the current picture,
-                    // decoding a chunk first if muting skipped that work.
-                    if self.audio.covers(self.project.playhead) {
-                        self.maybe_start_audio();
-                    } else {
-                        self.ensure_audio_ahead();
+                if self.playing_preview {
+                    self.reset_audio();
+                    if !self.muted {
+                        self.begin_audio_from(self.project.playhead);
                     }
                 }
             }
@@ -2330,6 +2378,26 @@ impl ClipForgeApp {
         }
     }
 
+    // Arc identity distinguishes a re-import even when undo reuses a source ID.
+    fn enrich_source(
+        &mut self,
+        info: &Arc<cf_core::MediaInfo>,
+        apply: impl Fn(&mut cf_core::MediaSource),
+    ) {
+        for project in std::iter::once(&mut self.project)
+            .chain(self.drag_before.iter_mut())
+            .chain(self.history.snapshots_mut())
+        {
+            if let Some(source) = project
+                .sources
+                .iter_mut()
+                .find(|s| Arc::ptr_eq(info, &s.info))
+            {
+                apply(source);
+            }
+        }
+    }
+
     fn poll_imports(&mut self) {
         while let Some(event) = self.importer.try_recv() {
             match event {
@@ -2356,15 +2424,11 @@ impl ClipForgeApp {
                 }
                 ImportEvent::Metadata {
                     source,
-                    keyframe_warning,
+                    timing,
+                    ready,
                 } => {
                     let name = source.display_name();
                     self.pending_imports.retain(|pending| pending != &name);
-
-                    if let Some(warning) = keyframe_warning {
-                        log::warn!("keyframe index for {name} degraded: {warning}");
-                    }
-
                     // Place the source on the video track right away; P4 makes
                     // the resulting clip editable.
                     let clip_id = self.project.add_source(source);
@@ -2375,7 +2439,7 @@ impl ClipForgeApp {
                         .unwrap_or(cf_core::Time::ZERO);
 
                     self.selected_clip = Some(clip_id);
-                    self.stop_playback();
+                    self.pause_transport();
                     self.project.set_playhead(start);
                     // Fit the view once, when the first clip arrives.
                     if self
@@ -2383,26 +2447,21 @@ impl ClipForgeApp {
                         .video_track()
                         .is_some_and(|t| t.clips.len() == 1)
                     {
-                        self.timeline_view.width = 0.0; // recomputed on draw
-                        self.fit_timeline_pending = true;
+                        self.fit_timeline = true;
                     }
                     self.request_seek(false);
+                    timing.mark("timeline", ready);
+                    self.import_frame = Some((timing, Instant::now()));
                     self.notify(StatusMessage::Imported(name));
                 }
-                ImportEvent::Thumbs { source_id, strip } => {
-                    // Attach to the live source so the preview worker can use
-                    // it; nothing else in the project changes.
-                    if let Some(source) = self
-                        .project
-                        .sources
-                        .iter_mut()
-                        .find(|source| source.id == source_id)
-                    {
-                        source.set_thumbs(strip);
+                ImportEvent::Index { info, index } => {
+                    self.enrich_source(&info, |s| s.keyframes = index.clone());
+                    if self.export_open {
+                        self.refresh_export_plan();
                     }
-                    // A drag may already have asked for a frame from this
-                    // source; refresh so the next seek can use the strip.
-                    self.strip_cache.clear();
+                }
+                ImportEvent::Thumbs { info, strip } => {
+                    self.enrich_source(&info, |s| s.thumbs = Some(strip.clone()));
                 }
                 ImportEvent::Failed { path, error } => {
                     let name = file_label(&path);
@@ -2451,6 +2510,7 @@ impl ClipForgeApp {
             .is_none_or(|prev| (prev - current).abs() > 1e-3);
         if changed {
             self.last_pixels_per_point = Some(current);
+            ctx.request_repaint();
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::Vec2::from(
                 crate::win_dpi::MIN_WINDOW_SIZE,
             )));
@@ -2545,18 +2605,18 @@ impl eframe::App for ClipForgeApp {
         self.poll_imports();
         // A scrub paints the nearest keyframe before anything else this frame;
         // the exact frame, when it lands, replaces it.
-        if let Some(frame) = self.pending_strip_frame.take() {
-            self.frame_aspect = if frame.height > 0 {
-                frame.width as f32 / frame.height as f32
-            } else {
-                16.0 / 9.0
-            };
-            self.upload_frame(
-                &ctx,
-                &frame.rgba,
-                frame.width as usize,
-                frame.height as usize,
-            );
+        if let Some((key, frame)) = self.samples.take() {
+            if self.shown_strip != Some(key) {
+                self.shown_strip = Some(key);
+                self.frame_aspect = frame.width as f32 / frame.height as f32;
+                Self::upload_frame(
+                    &mut self.strip_texture,
+                    &ctx,
+                    &frame.rgba,
+                    frame.width as usize,
+                    frame.height as usize,
+                );
+            }
         }
         self.poll_preview(&ctx);
         self.poll_audio(&ctx);
@@ -2564,6 +2624,13 @@ impl eframe::App for ClipForgeApp {
         self.poll_update(&ctx);
         self.handle_shortcuts(&ctx);
         self.sync_min_inner_size(&ctx);
+        // One deferred pass after the last size change also covers a skipped
+        // presentation during swap-chain reconfiguration. Never poll at idle.
+        let size = ui.max_rect().size();
+        if size.x > 0. && size.y > 0. && self.last_client_size != Some(size) {
+            self.last_client_size = Some(size);
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
         self.maybe_follow_system_theme(&ctx);
         self.handle_dropped_files(&ctx);
 
@@ -2589,11 +2656,14 @@ impl eframe::App for ClipForgeApp {
             )
             .show(ui, |ui| self.status_bar(ui));
 
+        // Leave room for the preview and transport when shrinking a window
+        // that previously had a tall timeline panel.
+        let timeline_max = (ui.available_height() - 210.).clamp(160., 440.);
         Panel::bottom("clipforge_timeline")
             .resizable(true)
             .default_size(Metrics::TIMELINE_DEFAULT_HEIGHT)
             .min_size(160.0)
-            .max_size(440.0)
+            .max_size(timeline_max)
             .frame(
                 Frame::new()
                     .fill(p.bg_panel)
@@ -2780,6 +2850,188 @@ mod project_tests {
             cf_core::KeyframeIndex::new(vec![cf_core::Time::ZERO]),
         )));
         id
+    }
+
+    #[test]
+    fn background_index_survives_undo_and_redo() {
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        let id = add_video(&mut app, "test.mp4");
+        let source = &mut app.project.sources[0];
+        source.keyframes = Arc::new(cf_core::KeyframeIndex::pending());
+        let info = source.info.clone();
+        app.export_mode = ExportMode::Lossless;
+        app.refresh_export_plan();
+        assert_eq!(
+            app.export_blocker,
+            Some(cf_core::media::export::ExportBlocker::KeyframesPending)
+        );
+        let unrelated = Arc::new((*info).clone());
+        app.history
+            .push("edit.split", app.project.clone(), app.project.clone());
+        app.history.undo(&mut app.project);
+        app.enrich_source(&unrelated, |_| panic!("same path, different import"));
+        let index = Arc::new(cf_core::KeyframeIndex::new(vec![cf_core::Time::ZERO]));
+        app.enrich_source(&info, |s| s.keyframes = index.clone());
+        app.history.redo(&mut app.project);
+        app.refresh_export_plan();
+        assert_ne!(
+            app.export_blocker,
+            Some(cf_core::media::export::ExportBlocker::KeyframesPending)
+        );
+        assert!(Arc::ptr_eq(
+            &app.project.source(id).unwrap().keyframes,
+            &index
+        ));
+        app.history.undo(&mut app.project);
+        assert!(Arc::ptr_eq(
+            &app.project.source(id).unwrap().keyframes,
+            &index
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and sample fixtures"]
+    fn batch_import_reaches_timeline_before_analysis() {
+        use cf_core::media::ffmpeg;
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        let (install, _) = ffmpeg::discover(None).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("long.mp4");
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media");
+        assert!(ffmpeg::hidden_command(&install.ffmpeg)
+            .args(["-v", "error", "-stream_loop", "14", "-i"])
+            .arg(fixtures.join("sample_h264.mp4"))
+            .args(["-c", "copy"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        app.importer.discover(None);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while app.engine.is_none() {
+            app.poll_imports();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let started = Instant::now();
+        app.request_import(path.clone());
+        app.request_import(fixtures.join("sample_noaudio.webm"));
+        let mut observed = false;
+        loop {
+            app.poll_imports();
+            app.poll_preview(&ctx);
+            assert!(Instant::now() < deadline);
+            if app.project.sources.len() == 2 {
+                if !observed {
+                    eprintln!("two timeline clips in {:?}", started.elapsed());
+                    assert_eq!(app.project.sources[0].path(), &path);
+                    assert!(app.project.sources[0].thumbs.is_none());
+                    observed = true;
+                }
+                if app
+                    .project
+                    .sources
+                    .iter()
+                    .all(|s| !s.keyframes.is_pending() && s.thumbs.is_some())
+                    && app.import_frame.is_none()
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.frame_texture.is_some());
+        assert!(app.pending_imports.is_empty());
+        eprintln!("background complete in {:?}", started.elapsed());
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg; exercises the application clock and egui texture updates"]
+    fn scrub_release_and_play_at_sixty_fps() {
+        use cf_core::media::{discover, probe, thumbs};
+        use cf_core::Time;
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        let (install, source) = discover(None).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sample60.mp4");
+        assert!(cf_core::media::ffmpeg::hidden_command(&install.ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1280x720:rate=60",
+                "-t",
+                "2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let info = probe::probe(&install, &path).unwrap();
+        let strip = thumbs::build(&install, &path, &info, 240, 1024 * 1024).unwrap();
+        let id = app.project.alloc_source_id();
+        let mut media =
+            cf_core::MediaSource::new(id, info, cf_core::KeyframeIndex::new(vec![Time::ZERO]));
+        media.set_thumbs(strip);
+        app.project.add_source(media);
+        app.engine = Some(EngineInfo {
+            install: Arc::new(install),
+            source,
+        });
+        for i in 0..40 {
+            app.project.set_playhead(Time(i * 25000));
+            app.seek_frame(false, true);
+            assert!(app.awaiting.is_none());
+        }
+        assert!(app.deferred_seek.is_some());
+        let sample_deadline = Instant::now() + Duration::from_secs(2);
+        while app.samples.take().is_none() {
+            assert!(Instant::now() < sample_deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.project.set_playhead(Time::ZERO);
+        app.request_seek(true);
+        assert!(app.deferred_seek.is_none());
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while app.awaiting.is_some() {
+            app.poll_preview(&ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.frame_texture.is_some());
+        let started = Instant::now();
+        app.start_playback();
+        let mut count = 0;
+        let mut first = None;
+        while app.playing_preview {
+            app.poll_preview(&ctx);
+            if let Some(run) = &app.playback {
+                count = run.presented();
+                if count > 0 {
+                    first.get_or_insert(started.elapsed());
+                }
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        eprintln!(
+            "headless egui: first {:?}, {count}/120 frames, elapsed {:?}",
+            first,
+            started.elapsed()
+        );
+        assert!((1..=120).contains(&count));
+        assert_eq!(app.project.playhead, Time(2000000));
+        assert!(started.elapsed() >= Duration::from_millis(1950));
     }
 
     #[test]

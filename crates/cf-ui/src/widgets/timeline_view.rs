@@ -9,9 +9,10 @@ use cf_core::time::{Time, TimeRange};
 /// Pixel distance from the left edge of the track area to time zero.
 pub const TRACK_HEAD_WIDTH: f32 = 64.0;
 
-/// Minimum and maximum horizontal zoom, in pixels per second.
+/// Normal zoom-out floor. Longer sequences can go below it to fit the viewport.
 pub const MIN_PX_PER_SEC: f32 = 2.0;
 pub const MAX_PX_PER_SEC: f32 = 600.0;
+const FIT_FRACTION: f32 = 0.94;
 pub const DEFAULT_PX_PER_SEC: f32 = 48.0;
 
 /// Which part of the timeline is visible and at what scale.
@@ -93,7 +94,8 @@ impl TimelineView {
     /// Zooms around `anchor_x` so the time under the cursor stays put.
     pub fn zoom_at(&mut self, anchor_x: f32, factor: f32, content_end: Time) {
         let anchor_time = self.x_to_time(anchor_x);
-        self.px_per_sec = (self.px_per_sec * factor).clamp(MIN_PX_PER_SEC, MAX_PX_PER_SEC);
+        let floor = self.fit_scale(content_end).min(MIN_PX_PER_SEC);
+        self.px_per_sec = (self.px_per_sec * factor).clamp(floor, MAX_PX_PER_SEC);
 
         // Put `anchor_time` back under `anchor_x` at the new scale.
         let offset = (anchor_x / self.px_per_sec) as f64;
@@ -101,12 +103,28 @@ impl TimelineView {
         self.clamp_scroll(content_end);
     }
 
-    /// Fits `content_end` into the visible width, with a little padding.
+    fn fit_scale(&self, end: Time) -> f32 {
+        let duration = end.as_secs_f64().max(1.0);
+        ((self.width.max(1.0) as f64 * FIT_FRACTION as f64 / duration) as f32).min(MAX_PX_PER_SEC)
+    }
+
+    /// Fit the whole sequence, retaining a visible gutter after the last clip.
     pub fn fit(&mut self, content_end: Time) {
-        let seconds = content_end.as_secs_f64().max(1.0);
         self.scroll = Time::ZERO;
-        self.px_per_sec = ((self.width * 0.96) as f64 / seconds) as f32;
-        self.px_per_sec = self.px_per_sec.clamp(MIN_PX_PER_SEC, MAX_PX_PER_SEC);
+        self.px_per_sec = self.fit_scale(content_end);
+    }
+
+    pub fn is_fitted(&self, end: Time) -> bool {
+        self.scroll == Time::ZERO && self.px_per_sec == self.fit_scale(end)
+    }
+
+    pub fn layout(&mut self, width: f32, end: Time, fit: bool) {
+        self.width = width.max(1.);
+        if fit {
+            self.fit(end);
+        } else {
+            self.clamp_scroll(end);
+        }
     }
 }
 
@@ -126,7 +144,7 @@ pub struct Tick {
 /// major interval into 4 or 5 parts, whichever the step divides cleanly.
 pub fn tick_steps(px_per_sec: f32) -> (f64, f64) {
     // Aim for a labelled tick roughly every 90 px.
-    let target = 90.0 / px_per_sec.max(0.001) as f64;
+    let target = 90.0 / px_per_sec.max(f32::EPSILON) as f64;
 
     const STEPS: [f64; 16] = [
         0.04, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0,
@@ -136,7 +154,7 @@ pub fn tick_steps(px_per_sec: f32) -> (f64, f64) {
     let major = STEPS
         .into_iter()
         .find(|step| *step >= target)
-        .unwrap_or(3600.0);
+        .unwrap_or_else(|| (target / 3600.0).ceil() * 3600.0);
 
     let minor = if major >= 60.0 {
         // Minutes and up: 4 subdivisions reads better than 5 at this length.
@@ -184,7 +202,10 @@ pub fn visible_ticks(view: &TimelineView, max_ticks: usize) -> Vec<Tick> {
                 major: major_us > 0 && t % major_us == 0,
             });
         }
-        t += step_us;
+        let Some(next) = t.checked_add(step_us) else {
+            break;
+        };
+        t = next;
     }
     ticks
 }
@@ -304,7 +325,39 @@ mod tests {
         let mut view = view();
         view.fit(Time::from_secs(100.0));
         assert_eq!(view.scroll, Time::ZERO);
-        assert!((view.px_per_sec - 9.6).abs() < 0.01);
+        assert!((view.px_per_sec - 9.4).abs() < 0.01);
+    }
+
+    #[test]
+    fn long_sequences_fit_on_resize_and_zoom_back_out() {
+        for seconds in [2820., 7200., 86400., 172800.] {
+            let end = Time::from_secs(seconds);
+            let mut v = view();
+            for width in [1190., 840., 2400., 780.] {
+                v.layout(width, end, true);
+                assert!((v.time_to_x(end) - width * FIT_FRACTION).abs() < 0.1);
+                assert!(v.visible_duration() > end);
+                let majors: Vec<_> = visible_ticks(&v, 400)
+                    .into_iter()
+                    .filter(|t| t.major)
+                    .collect();
+                assert!(majors.len() > 1);
+                assert!(majors.windows(2).all(|p| p[1].x - p[0].x > 85.));
+                v.zoom_at(width * 0.6, 3., end);
+                assert!(!v.is_fitted(end));
+                v.zoom_at(width * 0.6, 0.01, end);
+                assert!(v.is_fitted(end));
+            }
+        }
+    }
+    #[test]
+    fn manual_zoom_survives_resize_and_scroll_stays_valid() {
+        let mut v = view();
+        let end = Time::from_secs(100.);
+        v.scroll_by(end, end);
+        v.layout(2000., end, false);
+        assert_eq!(v.px_per_sec, 50.);
+        assert_eq!(v.scroll, Time::from_secs(60.));
     }
 
     #[test]

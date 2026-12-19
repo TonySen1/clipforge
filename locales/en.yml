@@ -188,6 +188,7 @@ export:
   failed: Export failed
   details: FFmpeg output
   blocker:
+    indexing: Indexing keyframes. Lossless export will be available when indexing finishes.
     keyframes: Keyframes for this clip are unavailable, so a lossless cut point cannot be chosen. Use a precise export instead.
     empty_range: The selected range is empty after snapping to keyframes.
     output_is_input: The output path is the same as an input file. Choose a different destination.

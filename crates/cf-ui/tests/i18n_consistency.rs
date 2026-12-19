@@ -98,6 +98,7 @@ const DYNAMIC_KEYS: &[&str] = &[
     "export.mode_precise_hint",
     // ExportBlocker
     "export.blocker.keyframes",
+    "export.blocker.indexing",
     "export.blocker.empty_range",
     "export.blocker.output_is_input",
     "export.blocker.engine_missing",

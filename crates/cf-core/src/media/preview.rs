@@ -113,6 +113,49 @@ pub(crate) fn video_filter(info: &MediaInfo, size: PreviewSize) -> String {
     }
 }
 
+/// One token per request. Never hold the lock during a pipe read or wait.
+#[derive(Clone, Debug, Default)]
+pub struct DecodeCancel(std::sync::Arc<std::sync::Mutex<DecoderState>>);
+#[derive(Debug, Default)]
+struct DecoderState {
+    cancelled: bool,
+    child: Option<Child>,
+}
+impl DecodeCancel {
+    pub fn cancel(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.cancelled = true;
+        if let Some(child) = &mut state.child {
+            let _ = child.kill();
+        }
+    }
+    pub fn cancelled(&self) -> bool {
+        self.0.lock().unwrap().cancelled
+    }
+    fn attach(&self, mut child: Child) -> DecoderGuard {
+        let mut state = self.0.lock().unwrap();
+        if state.cancelled {
+            let _ = child.kill();
+        }
+        assert!(state.child.is_none());
+        state.child = Some(child);
+        DecoderGuard {
+            token: self.clone(),
+        }
+    }
+}
+struct DecoderGuard {
+    token: DecodeCancel,
+}
+impl Drop for DecoderGuard {
+    fn drop(&mut self) {
+        let child = self.token.0.lock().unwrap().child.take();
+        if let Some(mut child) = child {
+            terminate(&mut child);
+        }
+    }
+}
+
 /// Decodes exactly one frame at `at`.
 ///
 /// `precise` trades a second seek for frame-accurate output. Fast seeks snap
@@ -126,6 +169,25 @@ pub fn decode_frame(
     size: PreviewSize,
     precise: bool,
 ) -> Result<Frame, CoreError> {
+    decode_cancellable(
+        install,
+        path,
+        info,
+        at,
+        size,
+        precise,
+        &DecodeCancel::default(),
+    )
+}
+pub fn decode_cancellable(
+    install: &FfmpegInstall,
+    path: &Path,
+    info: &MediaInfo,
+    at: Time,
+    size: PreviewSize,
+    precise: bool,
+    cancel: &DecodeCancel,
+) -> Result<Frame, CoreError> {
     if size.width == 0 || size.height == 0 {
         return Err(CoreError::FfmpegBadOutput {
             program: "scale".to_owned(),
@@ -135,6 +197,7 @@ pub fn decode_frame(
 
     let seconds = at.as_secs_f64().max(0.0);
     let mut cmd = hidden_command(&install.ffmpeg);
+    cmd.args(["-threads", "3", "-filter_threads", "1"]);
 
     if precise {
         // Seek to just before the target so the second (accurate) seek only
@@ -164,6 +227,8 @@ pub fn decode_frame(
             &video_filter(info, size),
             "-f",
             "rawvideo",
+            "-threads",
+            "1",
             "-pix_fmt",
             "rgba",
             "pipe:1",
@@ -178,10 +243,9 @@ pub fn decode_frame(
         })?;
 
     let mut rgba = vec![0u8; size.frame_bytes()];
-    let read = read_exact_or_less(&mut child, &mut rgba);
-    let status = child.wait();
-
-    let filled = read?;
+    let stdout = child.stdout.take();
+    let _guard = cancel.attach(child);
+    let filled = read_exact_or_less(stdout, &mut rgba)?;
     if filled < rgba.len() {
         // A short read means the seek landed past the last frame, which is a
         // normal outcome for "end of file" requests, not a failure.
@@ -191,8 +255,6 @@ pub fn decode_frame(
         });
     }
 
-    let _ = status;
-
     Ok(Frame {
         width: size.width,
         height: size.height,
@@ -201,8 +263,8 @@ pub fn decode_frame(
     })
 }
 
-fn read_exact_or_less(child: &mut Child, buf: &mut [u8]) -> Result<usize, CoreError> {
-    let Some(stdout) = child.stdout.as_mut() else {
+fn read_exact_or_less(stdout: Option<ChildStdout>, buf: &mut [u8]) -> Result<usize, CoreError> {
+    let Some(stdout) = stdout else {
         return Ok(0);
     };
     let mut reader = BufReader::new(stdout);
@@ -225,7 +287,7 @@ fn read_exact_or_less(child: &mut Child, buf: &mut [u8]) -> Result<usize, CoreEr
 
 /// A running `ffmpeg` process streaming frames from `start` onward.
 pub struct PlaybackProcess {
-    child: Child,
+    _guard: DecoderGuard,
     reader: BufReader<ChildStdout>,
     size: PreviewSize,
     frame_rate: FrameRate,
@@ -238,8 +300,6 @@ pub struct PlaybackProcess {
 impl PlaybackProcess {
     /// Spawns a decoder positioned at `start`.
     ///
-    /// `-re` makes FFmpeg emit frames at wall-clock speed, so the UI does not
-    /// need its own frame clock: reading a frame simply blocks until it is due.
     pub fn spawn(
         install: &FfmpegInstall,
         path: &Path,
@@ -247,12 +307,56 @@ impl PlaybackProcess {
         start: Time,
         size: PreviewSize,
     ) -> Result<Self, CoreError> {
+        Self::open(install, path, info, start, size, None)
+    }
+    /// Caller paces presentation and bounds read-ahead.
+    pub fn prefetch(
+        install: &FfmpegInstall,
+        path: &Path,
+        info: &MediaInfo,
+        start: Time,
+        size: PreviewSize,
+        cancel: &DecodeCancel,
+    ) -> Result<Self, CoreError> {
+        Self::open(install, path, info, start, size, Some(cancel))
+    }
+    fn open(
+        install: &FfmpegInstall,
+        path: &Path,
+        info: &MediaInfo,
+        start: Time,
+        size: PreviewSize,
+        cancel: Option<&DecodeCancel>,
+    ) -> Result<Self, CoreError> {
         let seconds = start.as_secs_f64().max(0.0);
         let mut child = hidden_command(&install.ffmpeg)
-            .args(["-v", "error", "-nostdin", "-re", "-ss"])
+            .args(["-v", "error", "-nostdin"])
+            .args(cancel.is_none().then_some("-re"))
+            .args([
+                "-threads",
+                if info.video.width.max(info.video.height) > 1920 {
+                    "8"
+                } else {
+                    "4"
+                },
+                "-filter_threads",
+                "2",
+            ])
+            .arg("-ss")
             .arg(format!("{seconds:.6}"))
             .arg("-i")
             .arg(path)
+            // Rawvideo has no timestamps. Match the scheduler's rational
+            // cadence explicitly, including variable-rate input.
+            .args([
+                "-r",
+                &format!(
+                    "{}/{}",
+                    info.video.frame_rate.num, info.video.frame_rate.den
+                ),
+                "-fps_mode",
+                "cfr",
+            ])
             .args([
                 "-an",
                 "-sn",
@@ -261,6 +365,8 @@ impl PlaybackProcess {
                 &video_filter(info, size),
                 "-f",
                 "rawvideo",
+                "-threads",
+                "1",
                 "-pix_fmt",
                 "rgba",
                 "pipe:1",
@@ -283,8 +389,8 @@ impl PlaybackProcess {
             })?;
 
         Ok(Self {
-            child,
-            reader: BufReader::with_capacity(size.frame_bytes() * 2, stdout),
+            _guard: cancel.cloned().unwrap_or_default().attach(child),
+            reader: BufReader::new(stdout),
             size,
             frame_rate: info.video.frame_rate,
             next_time: start,
@@ -335,15 +441,6 @@ impl PlaybackProcess {
             rgba: std::mem::take(buf),
             time,
         })
-    }
-}
-
-impl Drop for PlaybackProcess {
-    fn drop(&mut self) {
-        // Killing before waiting avoids a deadlock if the child is blocked
-        // writing to a pipe we are no longer reading.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

@@ -6,7 +6,7 @@
 //! stay cheap to clone.
 
 use crate::error::CoreError;
-use crate::media::ffmpeg::{hidden_command, FfmpegInstall};
+use crate::media::ffmpeg::{analysis_command, FfmpegInstall};
 use crate::time::Time;
 use std::path::Path;
 use std::process::Stdio;
@@ -21,6 +21,17 @@ pub struct KeyframeIndex {
 }
 
 impl KeyframeIndex {
+    /// Incomplete indexes must block stream-copy and smart-cut planning.
+    pub fn pending() -> Self {
+        Self {
+            times: Vec::new(),
+            degraded: true,
+        }
+    }
+    pub fn is_pending(&self) -> bool {
+        self.degraded && self.times.is_empty()
+    }
+
     pub fn new(mut times: Vec<Time>) -> Self {
         times.sort_unstable();
         times.dedup();
@@ -109,12 +120,14 @@ pub type SharedKeyframes = Arc<KeyframeIndex>;
 /// Uses `-skip_frame nokey`, which makes the decoder skip non-keyframes: on a
 /// 2-hour file this is far cheaper than decoding everything and filtering.
 pub fn probe(install: &FfmpegInstall, path: &Path) -> Result<KeyframeIndex, CoreError> {
-    let output = hidden_command(&install.ffprobe)
+    let output = analysis_command(&install.ffprobe)
         .args([
             "-v",
             "error",
             "-select_streams",
             "v:0",
+            "-threads",
+            "2",
             "-skip_frame",
             "nokey",
             "-show_entries",

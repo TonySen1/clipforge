@@ -296,14 +296,16 @@ pub fn metadata(ui: &mut Ui, p: &Palette, source: Option<&MediaSource>) {
         row(ui, p, &tr("media.size"), &fmt_bytes(size));
     }
 
-    let keyframes = if source.keyframes.is_degraded() {
+    let keyframes = if source.keyframes.is_pending() {
+        tr("media.loading").to_string()
+    } else if source.keyframes.is_degraded() {
         tr("media.degraded_keyframes").to_string()
     } else {
         source.keyframes.len().to_string()
     };
     row(ui, p, &tr("media.keyframes"), &keyframes);
 
-    if source.keyframes.is_degraded() {
+    if source.keyframes.is_degraded() && !source.keyframes.is_pending() {
         ui.add_space(6.0);
         egui::Frame::new()
             .fill(p.accent_soft)

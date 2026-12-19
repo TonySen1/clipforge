@@ -22,7 +22,7 @@ fn main() -> eframe::Result {
     let startup_files: Vec<std::path::PathBuf> = std::env::args_os()
         .skip(1)
         .map(std::path::PathBuf::from)
-        .filter(|path| path.is_file())
+        // The import worker validates paths. A disconnected share must not block window creation.
         .collect();
 
     let options = eframe::NativeOptions {

@@ -188,6 +188,7 @@ export:
   failed: 导出失败
   details: FFmpeg 输出
   blocker:
+    indexing: 正在扫描关键帧，完成后可使用无损导出。
     keyframes: 该片段的关键帧不可用，无法确定无损剪切点。请改用精确导出。
     empty_range: 吸附到关键帧后范围为空。
     output_is_input: 输出路径与输入文件相同，请选择其他位置。
