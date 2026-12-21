@@ -136,6 +136,12 @@ pub struct Preferences {
     pub ffmpeg_path: Option<PathBuf>,
     /// Preferred preview height cap; resolution is further capped by source.
     pub preview_max_height: u32,
+    pub preview_muted: bool,
+    /// Gain in thousandths, matching the preview audio engine.
+    pub preview_volume_milli: u16,
+    pub arrow_by_seconds: bool,
+    /// Remember the last interval even while stepping by frame.
+    pub arrow_seconds: u32,
     pub preview_quality: PreviewQuality,
     /// Drop empty spans between clips instead of rendering them as black and
     /// silence. Lossless export cannot represent gaps at all, so this also
@@ -183,6 +189,10 @@ impl Default for Preferences {
             last_import_dir: None,
             ffmpeg_path: None,
             preview_max_height: 720,
+            preview_muted: true,
+            preview_volume_milli: 800,
+            arrow_by_seconds: false,
+            arrow_seconds: 1,
             preview_quality: PreviewQuality::default(),
             remove_gaps_on_export: false,
             capture_suffix: crate::media::capture::DEFAULT_SUFFIX.to_owned(),
@@ -192,6 +202,10 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub fn preview_volume(&self) -> f32 {
+        self.preview_volume_milli.min(1000) as f32 / 1000.0
+    }
+
     pub fn config_dir() -> Result<PathBuf, CoreError> {
         let dirs = directories::ProjectDirs::from("io", "ClipForge", "ClipForge")
             .ok_or(CoreError::NoConfigDir)?;
@@ -222,7 +236,18 @@ impl Preferences {
 
     pub fn load_from(path: &Path) -> Result<Self, CoreError> {
         let data = std::fs::read_to_string(path).map_err(|source| CoreError::io(path, source))?;
-        Ok(serde_json::from_str(&data)?)
+        let json: serde_json::Value = serde_json::from_str(&data)?;
+        // Older builds encoded the mode in the interval (0 = frame).
+        let legacy_seconds = json.get("arrow_by_seconds").is_none()
+            && json
+                .get("arrow_seconds")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                > 0;
+        let mut prefs: Self = serde_json::from_value(json)?;
+        prefs.arrow_by_seconds |= legacy_seconds;
+        prefs.arrow_seconds = prefs.arrow_seconds.clamp(1, 3600);
+        Ok(prefs)
     }
 
     pub fn save(&self) -> Result<(), CoreError> {
@@ -268,6 +293,30 @@ mod tests {
     }
 
     #[test]
+    fn arrow_interval_survives_frame_mode_and_restart() {
+        let dir = std::env::temp_dir().join(format!("clipforge-arrows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("preferences.json");
+        for data in ["{}", r#"{"arrow_seconds":0}"#] {
+            std::fs::write(&path, data).unwrap();
+            let prefs = Preferences::load_from(&path).unwrap();
+            assert!(!prefs.arrow_by_seconds);
+            assert_eq!(prefs.arrow_seconds, 1);
+        }
+        std::fs::write(&path, r#"{"arrow_seconds":12}"#).unwrap();
+        let mut prefs = Preferences::load_from(&path).unwrap();
+        assert!(prefs.arrow_by_seconds);
+        prefs.arrow_by_seconds = false;
+        prefs.save_to(&path).unwrap();
+        let mut restored = Preferences::load_from(&path).unwrap();
+        assert!(!restored.arrow_by_seconds);
+        restored.arrow_by_seconds = true;
+        assert_eq!(restored.arrow_seconds, 12);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn preferences_round_trip() {
         let prefs = Preferences {
             theme: ThemeMode::Dark,
@@ -276,6 +325,10 @@ mod tests {
             ffmpeg_path: None,
             preview_max_height: 720,
             preview_quality: PreviewQuality::default(),
+            preview_muted: false,
+            preview_volume_milli: 375,
+            arrow_by_seconds: true,
+            arrow_seconds: 5,
             remove_gaps_on_export: true,
             capture_suffix: "-poster".to_owned(),
             capture_format: CaptureFormat::Jpg,

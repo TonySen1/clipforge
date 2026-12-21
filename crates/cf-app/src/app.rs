@@ -10,6 +10,7 @@ use cf_core::media::export::{
     check_compat, only_segments, plan_precise, plan_smart_cut, timeline_pieces, CompatReport,
     EncoderSpeed, ExportMode, ExportRange, PreciseSettings,
 };
+use cf_core::media::preview::SeekMode;
 use cf_core::{CoreError, History, MergeOutcome, Preferences, ThemeMode, TrimEdge};
 use cf_ui::dialogs::export::{self, ExportAction, ExportDialogState, RunningState};
 use cf_ui::dialogs::{about, settings};
@@ -111,8 +112,6 @@ pub struct ClipForgeApp {
     status: StatusMessage,
     status_until: Option<Instant>,
 
-    muted: bool,
-
     system_dark: bool,
     last_theme_check: Instant,
     /// Last observed `pixels_per_point`, used to resync `MinInnerSize` after
@@ -170,8 +169,8 @@ pub struct ClipForgeApp {
     audio: crate::audio::AudioEngine,
     /// Background decoder for the preview audio chunks.
     audio_worker: crate::audio::AudioWorker,
-    /// 0.0..=1.0, persisted in preferences.
-    volume: f32,
+    /// Coalesce slider changes until the pointer is released.
+    audio_prefs_dirty: bool,
     /// Bumped whenever the queued audio is dropped (seek, source change), so
     /// decode results from the previous position are ignored.
     audio_generation: u64,
@@ -242,6 +241,9 @@ impl ClipForgeApp {
         let palette = theme::apply(ctx, prefs.theme);
 
         let (logo_light, logo_dark, mark) = load_brand_textures(ctx);
+        let audio = crate::audio::AudioEngine::new();
+        audio.set_volume(prefs.preview_volume());
+        audio.set_muted(prefs.preview_muted);
 
         Self {
             prefs,
@@ -260,7 +262,6 @@ impl ClipForgeApp {
             about_open: false,
             status: StatusMessage::Ready,
             status_until: None,
-            muted: true,
             system_dark: theme::resolve_dark(ThemeMode::System),
             last_theme_check: Instant::now(),
             last_pixels_per_point: None,
@@ -295,9 +296,9 @@ impl ClipForgeApp {
             drag_before: None,
             scrubbing: false,
 
-            audio: crate::audio::AudioEngine::new(),
+            audio,
             audio_worker: crate::audio::AudioWorker::spawn(),
-            volume: 0.8,
+            audio_prefs_dirty: false,
             audio_generation: 0,
             audio_ahead_until: None,
             audio_pending: false,
@@ -583,13 +584,16 @@ impl ClipForgeApp {
             self.project.playhead,
             duration,
             self.playing_preview,
-            self.muted,
-            self.volume,
+            self.prefs.preview_muted,
+            self.prefs.preview_volume(),
             enabled,
             Some(&self.icons),
         );
         if let Some(action) = action {
             self.handle_transport(action);
+        }
+        if self.audio_prefs_dirty && !ui.input(|i| i.pointer.primary_down()) {
+            self.flush_audio_prefs();
         }
     }
 
@@ -651,12 +655,18 @@ impl ClipForgeApp {
     fn seek_frame(&mut self, precise: bool, dragging: bool) {
         self.pause_transport();
         self.finish_import_frame("superseded");
-        let previous = self.deferred_seek.take();
+        self.deferred_seek = None;
         let Some(engine) = &self.engine else {
             return;
         };
 
-        let Some((source_id, source_time)) = self.media_at(self.project.playhead) else {
+        // The ruler includes the end position, while clip ranges exclude it.
+        // Keep the playhead there but show the last decodable frame.
+        let at = self
+            .project
+            .playhead
+            .min(self.duration().saturating_sub(cf_core::Time(1)));
+        let Some((source_id, source_time)) = self.media_at(at) else {
             self.samples.clear();
             self.preview.send(PreviewRequest::Stop);
             self.shown_strip = None;
@@ -668,7 +678,17 @@ impl ClipForgeApp {
             return;
         };
 
+        // FFmpeg rounds a seek up to the next frame. Past the final frame's
+        // timestamp there is no next frame, even within the container duration.
+        let frame = source.info.video.frame_rate.frame_duration();
+        let last = source
+            .duration
+            .saturating_sub(frame)
+            .saturating_sub(cf_core::Time(1))
+            .max(cf_core::Time::ZERO);
+        let source_time = source_time.min(last);
         if self.preview_source != Some(source_id) {
+            self.awaiting = None;
             self.preview.send(PreviewRequest::Source {
                 id: source.id,
                 install: engine.install.clone(),
@@ -695,24 +715,55 @@ impl ClipForgeApp {
         let request = PreviewRequest::Seek {
             generation,
             time: source_time,
-            precise,
-        };
-        if dragging {
-            // Without a strip, throttle instead of endlessly postponing feedback.
-            let now = Instant::now();
-            let deadline = if sampled {
-                self.awaiting = None;
-                self.preview.send(PreviewRequest::Stop);
-                now + Duration::from_millis(90)
+            mode: if precise {
+                SeekMode::Precise
+            } else if dragging && !sampled {
+                SeekMode::Keyframe
             } else {
-                previous.map_or(now + Duration::from_millis(120), |(at, _)| at)
-            };
-            self.deferred_seek = Some((deadline, request));
-            self.preview
-                .wake_after(deadline.saturating_duration_since(now));
+                SeekMode::Fast
+            },
+        };
+        if dragging && sampled {
+            if self.awaiting.take().is_some() {
+                self.preview.send(PreviewRequest::Stop);
+            }
+            let delay = Duration::from_millis(90);
+            self.deferred_seek = Some((Instant::now() + delay, request));
+            self.preview.wake_after(delay);
+        } else if dragging && self.awaiting.is_some() {
+            // A slow seek must finish even when the pointer moves every frame.
+            // Keep only the newest target. Release bypasses this queue.
+            self.deferred_seek = Some((Instant::now(), request));
         } else {
-            self.awaiting = Some(generation);
-            self.preview.send(request);
+            self.dispatch_seek(request);
+        }
+    }
+
+    fn dispatch_seek(&mut self, request: PreviewRequest) {
+        let PreviewRequest::Seek {
+            generation,
+            time,
+            mode,
+        } = request
+        else {
+            unreachable!()
+        };
+        self.awaiting = Some(generation);
+        self.preview.send(request);
+        // If the pointer rests without being released, refine the rough frame.
+        // Any new movement replaces this timer with the latest drag target.
+        if mode == SeekMode::Keyframe {
+            self.preview_generation += 1;
+            let delay = Duration::from_millis(100);
+            self.deferred_seek = Some((
+                Instant::now() + delay,
+                PreviewRequest::Seek {
+                    generation: self.preview_generation,
+                    time,
+                    mode: SeekMode::Fast,
+                },
+            ));
+            self.preview.wake_after(delay);
         }
     }
 
@@ -806,7 +857,7 @@ impl ClipForgeApp {
     /// Chunks are contiguous: each one starts where the previous ended, so the
     /// callback can cross a boundary with a plain `pop_front`.
     fn ensure_audio_ahead(&mut self) {
-        if !self.playing_preview || self.muted || !self.audio.is_available() {
+        if !self.playing_preview || self.prefs.preview_muted || !self.audio.is_available() {
             return;
         }
         let playhead = self.project.playhead;
@@ -887,8 +938,8 @@ impl ClipForgeApp {
                 log::debug!("no audio in the requested span");
                 continue;
             }
-            self.audio.set_volume(self.volume);
-            self.audio.set_muted(self.muted);
+            self.audio.set_volume(self.prefs.preview_volume());
+            self.audio.set_muted(self.prefs.preview_muted);
             self.audio.push(decoded.buffer);
             got_audio = true;
         }
@@ -907,7 +958,7 @@ impl ClipForgeApp {
     /// playback frame and is a no-op once the clock is running.
     fn maybe_start_audio(&mut self) {
         if !self.playing_preview
-            || self.muted
+            || self.prefs.preview_muted
             || !self.audio.is_available()
             || !self.playback_frame_shown
         {
@@ -952,18 +1003,24 @@ impl ClipForgeApp {
     }
 
     fn poll_preview(&mut self, ctx: &egui::Context) {
-        use crate::preview::Presentation;
+        self.present_preview(ctx);
+        if self.awaiting.is_some() {
+            return;
+        }
         if let Some((deadline, _)) = &self.deferred_seek {
             let delay = deadline.saturating_duration_since(Instant::now());
             if delay.is_zero() {
                 if let Some((_, req)) = self.deferred_seek.take() {
-                    self.awaiting = Some(self.preview_generation);
-                    self.preview.send(req);
+                    self.dispatch_seek(req);
                 }
             } else {
                 ctx.request_repaint_after(delay);
             }
         }
+    }
+
+    fn present_preview(&mut self, ctx: &egui::Context) {
+        use crate::preview::Presentation;
         let drained = self.preview.drain();
         for (generation, detail) in drained.failures {
             if self.awaiting == Some(generation) {
@@ -973,7 +1030,7 @@ impl ClipForgeApp {
             }
         }
         let frame = if let Some(run) = self.playback.as_mut() {
-            let audio = if !self.muted && self.audio.is_playing() {
+            let audio = if !self.prefs.preview_muted && self.audio.is_playing() {
                 self.audio.position()
             } else {
                 None
@@ -1872,8 +1929,16 @@ impl ClipForgeApp {
 
         // `consume_key` matches the exact modifier set, so Ctrl+Shift+Z cannot
         // be swallowed by the Ctrl+Z branch and vice versa.
-        let (space, split, delete, undo, redo, merge, left, right, jump_start, jump_end) = ctx
-            .input_mut(|i| {
+        let (space, split, delete, undo, redo, merge, arrow, jump_start, jump_end) =
+            ctx.input_mut(|i| {
+                let arrow = [Modifiers::SHIFT, Modifiers::NONE]
+                    .into_iter()
+                    .find_map(|mods| {
+                        [Key::ArrowLeft, Key::ArrowRight]
+                            .into_iter()
+                            .find(|&key| i.consume_key(mods, key))
+                            .map(|key| (key, mods.shift))
+                    });
                 (
                     i.consume_key(Modifiers::NONE, Key::Space),
                     i.consume_key(Modifiers::NONE, Key::S),
@@ -1882,12 +1947,7 @@ impl ClipForgeApp {
                     i.consume_key(Modifiers::COMMAND, Key::Z),
                     i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z),
                     i.consume_key(Modifiers::NONE, Key::M),
-                    // Shift+arrow must be matched separately: `consume_key(NONE, ..)`
-                    // only fires when no modifier is held.
-                    i.consume_key(Modifiers::NONE, Key::ArrowLeft)
-                        || i.consume_key(Modifiers::SHIFT, Key::ArrowLeft),
-                    i.consume_key(Modifiers::NONE, Key::ArrowRight)
-                        || i.consume_key(Modifiers::SHIFT, Key::ArrowRight),
+                    arrow,
                     // Up/Down jump to the ends of the clip under the playhead,
                     // Home/End to the ends of the whole timeline.
                     i.consume_key(Modifiers::NONE, Key::ArrowUp),
@@ -1918,25 +1978,24 @@ impl ClipForgeApp {
             self.merge_selected();
         }
 
-        // Arrow keys step one frame; with Shift they step one second.
-        let step_secs = if ctx.input(|i| i.modifiers.shift) {
-            1.0
-        } else {
-            0.0
-        };
-        if left || right {
+        if let Some((key, shift)) = arrow {
             self.stop_playback();
-            let delta = if step_secs > 0.0 {
-                cf_core::Time::from_secs(step_secs)
-            } else {
+            let delta = if shift == self.prefs.arrow_by_seconds {
                 self.active_frame_rate().frame_duration()
+            } else {
+                cf_core::Time::from_secs(if self.prefs.arrow_by_seconds {
+                    self.prefs.arrow_seconds as f64
+                } else {
+                    1.0
+                })
             };
-            let signed = if left {
+            let signed = if key == Key::ArrowLeft {
                 cf_core::Time(-delta.micros())
             } else {
                 delta
             };
             self.project.nudge_playhead(signed);
+            self.follow_playhead = true;
             self.request_seek(true);
         }
 
@@ -2174,18 +2233,20 @@ impl ClipForgeApp {
                 }
             }
             TransportAction::MuteToggle => {
-                self.muted = !self.muted;
-                self.audio.set_muted(self.muted);
+                self.prefs.preview_muted = !self.prefs.preview_muted;
+                self.audio_prefs_dirty = true;
+                self.audio.set_muted(self.prefs.preview_muted);
                 if self.playing_preview {
                     self.reset_audio();
-                    if !self.muted {
+                    if !self.prefs.preview_muted {
                         self.begin_audio_from(self.project.playhead);
                     }
                 }
             }
             TransportAction::Volume(value) => {
-                self.volume = value;
-                self.audio.set_volume(value);
+                self.prefs.preview_volume_milli = (value.clamp(0.0, 1.0) * 1000.0).round() as u16;
+                self.audio.set_volume(self.prefs.preview_volume());
+                self.audio_prefs_dirty = true;
             }
             TransportAction::PrevFrame => {
                 self.stop_playback();
@@ -2478,6 +2539,12 @@ impl ClipForgeApp {
         self.status_until = Some(Instant::now() + Duration::from_secs(4));
     }
 
+    fn flush_audio_prefs(&mut self) {
+        if std::mem::take(&mut self.audio_prefs_dirty) {
+            self.persist_prefs();
+        }
+    }
+
     fn persist_prefs(&self) {
         if let Err(err) = self.prefs.save() {
             log::warn!("failed to save preferences: {err}");
@@ -2596,6 +2663,7 @@ impl ClipForgeApp {
 
 impl eframe::App for ClipForgeApp {
     fn on_exit(&mut self) {
+        self.flush_audio_prefs();
         self.preview.send(PreviewRequest::Shutdown);
         self.importer.shutdown();
     }
@@ -2850,6 +2918,186 @@ mod project_tests {
             cf_core::KeyframeIndex::new(vec![cf_core::Time::ZERO]),
         )));
         id
+    }
+
+    #[test]
+    fn preview_audio_survives_restart_and_unmute() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        std::fs::write(&path, "{}").unwrap();
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::load_from(&path).unwrap());
+        assert!(app.prefs.preview_muted);
+        assert_eq!(app.prefs.preview_volume(), 0.8);
+        app.handle_transport(TransportAction::Volume(0.375));
+        app.handle_transport(TransportAction::MuteToggle);
+        assert!(app.audio_prefs_dirty);
+        app.prefs.save_to(&path).unwrap();
+        drop(app);
+
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::load_from(&path).unwrap());
+        assert!(!app.prefs.preview_muted);
+        assert_eq!(app.prefs.preview_volume(), 0.375);
+        app.handle_transport(TransportAction::MuteToggle);
+        assert!(app.audio_prefs_dirty);
+        app.prefs.save_to(&path).unwrap();
+        drop(app);
+
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::load_from(&path).unwrap());
+        assert!(app.prefs.preview_muted);
+        app.handle_transport(TransportAction::MuteToggle);
+        assert_eq!(app.prefs.preview_volume(), 0.375);
+        assert!(!app.prefs.preview_muted);
+    }
+
+    #[test]
+    fn arrow_shortcuts_preserve_frame_mode_and_clamp_custom_steps() {
+        use cf_core::Time;
+        use egui::{Key, Modifiers};
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        add_video(&mut app, "test.mp4");
+        let frame = app.active_frame_rate().frame_duration();
+        let press = |app: &mut ClipForgeApp, key, modifiers| {
+            ctx.begin_pass(egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            });
+            app.handle_shortcuts(&ctx);
+            ctx.end_pass().textures_delta.clear();
+            app.project.playhead
+        };
+        assert_eq!(press(&mut app, Key::ArrowRight, Modifiers::NONE), frame);
+        assert_eq!(
+            press(&mut app, Key::ArrowRight, Modifiers::SHIFT),
+            Time(1_000_000 + frame.micros())
+        );
+        app.prefs.arrow_by_seconds = true;
+        app.prefs.arrow_seconds = 2;
+        assert_eq!(
+            press(&mut app, Key::ArrowLeft, Modifiers::SHIFT),
+            Time(1_000_000)
+        );
+        assert_eq!(
+            press(&mut app, Key::ArrowRight, Modifiers::NONE),
+            Time(3_000_000)
+        );
+        assert_eq!(
+            press(&mut app, Key::ArrowLeft, Modifiers::NONE),
+            Time(1_000_000)
+        );
+        assert_eq!(press(&mut app, Key::ArrowLeft, Modifiers::NONE), Time::ZERO);
+        app.prefs.arrow_by_seconds = false;
+        assert_eq!(
+            press(&mut app, Key::ArrowRight, Modifiers::SHIFT),
+            Time(1_000_000)
+        );
+        app.prefs.arrow_by_seconds = true;
+        assert_eq!(
+            press(&mut app, Key::ArrowRight, Modifiers::NONE),
+            Time(3_000_000)
+        );
+        app.prefs.arrow_seconds = 60;
+        assert_eq!(
+            press(&mut app, Key::ArrowRight, Modifiers::NONE),
+            app.duration()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and the sample fixture"]
+    fn scrub_without_strip_finishes_frames_while_moving() {
+        use cf_core::{
+            media::{discover, probe},
+            Time,
+        };
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        let (install, source) = discover(None).unwrap();
+        let fixture = std::env::var_os("CLIPFORGE_SCRUB_FIXTURE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../tests/fixtures/media/sample_h264.mp4")
+            });
+        let info = probe::probe(&install, &fixture).unwrap();
+        let id = app.project.alloc_source_id();
+        app.project.add_source(cf_core::MediaSource::new(
+            id,
+            info,
+            cf_core::KeyframeIndex::pending(),
+        ));
+        app.engine = Some(EngineInfo {
+            install: Arc::new(install),
+            source,
+        });
+        app.seek_frame(false, true);
+        let first = app.awaiting.unwrap();
+        for n in 1..=10 {
+            app.project.set_playhead(Time(n * 100_000));
+            app.seek_frame(false, true);
+            assert_eq!(app.awaiting, Some(first));
+        }
+        let newest = app.preview_generation;
+        let start = Instant::now();
+        for generation in [first, newest] {
+            while app.awaiting == Some(generation) {
+                app.poll_preview(&ctx);
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.frame_texture.is_some());
+            eprintln!("drag frame {generation} after {:?}", start.elapsed());
+            if generation == first {
+                assert_eq!(app.awaiting, Some(newest));
+                app.frame_texture = None;
+                app.project.set_playhead(Time(2_000_000));
+                app.seek_frame(false, true);
+            }
+        }
+        assert!(app.awaiting.is_some());
+        let started = Instant::now();
+        let mut updates = 0;
+        for n in 1..=120 {
+            app.project
+                .set_playhead(Time(app.duration().micros() * n / 121));
+            app.seek_frame(false, true);
+            app.frame_texture = None;
+            app.poll_preview(&ctx);
+            updates += usize::from(app.frame_texture.is_some());
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        eprintln!("{updates} preview updates in {:?}", started.elapsed());
+        app.request_seek(true);
+        assert!(app.deferred_seek.is_none());
+        assert_eq!(app.awaiting, Some(app.preview_generation));
+        app.frame_texture = None;
+        let released = Instant::now();
+        while app.awaiting.is_some() {
+            app.poll_preview(&ctx);
+            assert!(released.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.frame_texture.is_some());
+        eprintln!("release after {:?}", released.elapsed());
+
+        app.project.set_playhead(app.duration());
+        app.seek_frame(false, true);
+        let idle = Instant::now();
+        while app.deferred_seek.is_some() || app.awaiting.is_some() {
+            app.frame_texture = None;
+            app.poll_preview(&ctx);
+            assert!(idle.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.frame_texture.is_some());
+        assert_eq!(app.project.playhead, app.duration());
     }
 
     #[test]

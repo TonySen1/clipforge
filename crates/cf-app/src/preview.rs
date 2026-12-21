@@ -1,6 +1,6 @@
 //! Cancellable single-frame seeks and bounded timeline playback.
 use crate::frame_cache::FrameCache;
-use cf_core::media::preview::{decode_cancellable, DecodeCancel};
+use cf_core::media::preview::{decode_cancellable, DecodeCancel, SeekMode};
 use cf_core::media::{preview_size, FfmpegInstall, Frame, MediaInfo, PlaybackProcess, PreviewSize};
 use cf_core::time::Time;
 use cf_core::SourceId;
@@ -104,11 +104,11 @@ impl Samples {
 /// What the UI asks the worker to do.
 #[derive(Debug)]
 pub enum PreviewRequest {
-    /// Decode one frame. `precise` selects the frame-accurate (slower) seek.
+    /// Decode a single preview frame.
     Seek {
         generation: u64,
         time: Time,
-        precise: bool,
+        mode: SeekMode,
     },
     Stop,
     /// Switch sources. `max_edge` caps the decoded resolution.
@@ -266,7 +266,7 @@ fn run_loop(
             PreviewRequest::Seek {
                 generation,
                 time,
-                precise,
+                mode,
             } => {
                 if cancel.cancelled() {
                     continue;
@@ -294,7 +294,7 @@ fn run_loop(
                     &active.info,
                     time,
                     active.size,
-                    precise,
+                    mode,
                     &cancel,
                 );
                 if cancel.cancelled() {
@@ -302,7 +302,9 @@ fn run_loop(
                 }
                 match result {
                     Ok(frame) => {
-                        cache.insert(active.id, rate, frame.clone());
+                        if mode != SeekMode::Keyframe {
+                            cache.insert(active.id, rate, frame.clone());
+                        }
                         let _ = event_tx.send(PreviewEvent::Frame {
                             generation,
                             frame,
@@ -693,7 +695,7 @@ mod tests {
             worker.send(PreviewRequest::Seek {
                 generation,
                 time: Time::from_micros(200_000 * generation as i64),
-                precise: false,
+                mode: SeekMode::Fast,
             });
         }
 

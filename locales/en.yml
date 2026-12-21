@@ -48,6 +48,12 @@ update:
   launch_failed: "Cannot start installer"
 
 settings:
+  arrows: "Left and right arrows (← / →)"
+  frame_step: "One frame"
+  time_step: "By seconds"
+  seconds: " s"
+  shift_second: "← / → moves 1 frame    ·    Shift + ← / → moves 1 s"
+  shift_frame: "← / → moves {} s    ·    Shift + ← / → moves 1 frame"
   title: Settings
   appearance: Appearance
   theme: Theme

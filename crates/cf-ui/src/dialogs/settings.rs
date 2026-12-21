@@ -62,6 +62,34 @@ pub fn show(ctx: &Context, p: &Palette, prefs: &mut Preferences) -> SettingsActi
                 divider(ui, p);
                 ui.add_space(12.0);
 
+                section(ui, p, &tr("settings.arrows"));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if option(ui, p, !prefs.arrow_by_seconds, &tr("settings.frame_step")).clicked()
+                    {
+                        prefs.arrow_by_seconds = false;
+                    }
+                    if option(ui, p, prefs.arrow_by_seconds, &tr("settings.time_step")).clicked() {
+                        prefs.arrow_by_seconds = true;
+                    }
+                    if prefs.arrow_by_seconds {
+                        ui.add(
+                            egui::DragValue::new(&mut prefs.arrow_seconds)
+                                .range(1..=3600)
+                                .suffix(tr("settings.seconds")),
+                        );
+                    }
+                });
+                let hint = if prefs.arrow_by_seconds {
+                    tr("settings.shift_frame").replace("{}", &prefs.arrow_seconds.to_string())
+                } else {
+                    tr("settings.shift_second")
+                };
+                ui.label(RichText::new(hint).size(12.0).color(p.text_muted));
+                ui.add_space(16.0);
+                divider(ui, p);
+                ui.add_space(12.0);
+
                 section(ui, p, &tr("settings.export"));
                 ui.add_space(4.0);
                 ui.label(

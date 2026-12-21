@@ -88,7 +88,7 @@ pub fn ghost_button(ui: &mut Ui, p: &Palette, label: impl Into<String>) -> Respo
     .inner
 }
 
-/// Icon + label action button used for primary/secondary toolbar actions.
+/// Toolbar actions share a neutral surface. Only the primary label is accented.
 #[allow(clippy::too_many_arguments)]
 pub fn action_button(
     ui: &mut Ui,
@@ -128,15 +128,6 @@ pub fn action_button(
             Stroke::new(1.0, p.divider),
             p.text_muted,
         )
-    } else if primary {
-        let bg = if pressed {
-            p.accent
-        } else if hovered {
-            p.accent_hover
-        } else {
-            p.accent
-        };
-        (bg, Stroke::new(1.0, bg), p.text_on_accent)
     } else {
         let bg = if pressed {
             p.accent_soft
@@ -165,13 +156,14 @@ pub fn action_button(
     );
     paint_centered(painter, icons, icon, icon_box, icon_side, fg);
 
+    let label_color = if enabled && primary { p.accent } else { fg };
     let text_x = icon_box.right() + gap;
     painter.text(
         pos2(text_x, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.0),
-        fg,
+        label_color,
     );
 
     if hovered {

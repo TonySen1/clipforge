@@ -48,6 +48,12 @@ update:
   launch_failed: "无法启动安装向导"
 
 settings:
+  arrows: "左右方向键（← / →）"
+  frame_step: "逐帧"
+  time_step: "按秒跳转"
+  seconds: " 秒"
+  shift_second: "← / → 移动 1 帧    ·    Shift + ← / → 移动 1 秒"
+  shift_frame: "← / → 移动 {} 秒    ·    Shift + ← / → 移动 1 帧"
   title: 设置
   appearance: 外观
   theme: 主题

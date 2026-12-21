@@ -158,9 +158,7 @@ impl Drop for DecoderGuard {
 
 /// Decodes exactly one frame at `at`.
 ///
-/// `precise` trades a second seek for frame-accurate output. Fast seeks snap
-/// to the previous keyframe (up to the GOP length early), which is fine while
-/// scrubbing but wrong for "previous/next frame".
+/// `precise` adds a second seek for frame stepping.
 pub fn decode_frame(
     install: &FfmpegInstall,
     path: &Path,
@@ -175,17 +173,30 @@ pub fn decode_frame(
         info,
         at,
         size,
-        precise,
+        if precise {
+            SeekMode::Precise
+        } else {
+            SeekMode::Fast
+        },
         &DecodeCancel::default(),
     )
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeekMode {
+    /// Approximate only. Never cache this frame under the target timestamp.
+    Keyframe,
+    Fast,
+    Precise,
+}
+
 pub fn decode_cancellable(
     install: &FfmpegInstall,
     path: &Path,
     info: &MediaInfo,
     at: Time,
     size: PreviewSize,
-    precise: bool,
+    mode: SeekMode,
     cancel: &DecodeCancel,
 ) -> Result<Frame, CoreError> {
     if size.width == 0 || size.height == 0 {
@@ -199,7 +210,7 @@ pub fn decode_cancellable(
     let mut cmd = hidden_command(&install.ffmpeg);
     cmd.args(["-threads", "3", "-filter_threads", "1"]);
 
-    if precise {
+    if mode == SeekMode::Precise {
         // Seek to just before the target so the second (accurate) seek only
         // has to decode a couple of frames.
         let coarse = (seconds - 2.0).max(0.0);
@@ -210,12 +221,20 @@ pub fn decode_cancellable(
             .arg(path)
             .args(["-ss", &format!("{fine:.6}")]);
     } else {
+        if mode == SeekMode::Keyframe {
+            cmd.arg("-noaccurate_seek");
+        }
         cmd.args(["-v", "error", "-nostdin", "-ss"])
             .arg(format!("{seconds:.6}"))
             .arg("-i")
             .arg(path);
     }
 
+    // Raw video defaults to constant frame rate, which otherwise discards
+    // pre-target frames and defeats -noaccurate_seek on long GOPs.
+    if mode == SeekMode::Keyframe {
+        cmd.args(["-fps_mode", "passthrough"]);
+    }
     let mut child = cmd
         .args([
             "-frames:v",

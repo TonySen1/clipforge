@@ -211,59 +211,36 @@ pub fn transport(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        if is_primary {
-            let (fill, stroke, fg) = if !enabled {
-                (p.bg_elevated, Stroke::new(1.0, p.divider), p.text_muted)
-            } else if pressed {
-                (p.accent, Stroke::new(1.0, p.accent), p.text_on_accent)
-            } else if hovered || playing {
-                (
-                    p.accent_hover,
-                    Stroke::new(1.0, p.accent_hover),
-                    p.text_on_accent,
-                )
+        if !is_primary && (hovered || pressed) {
+            let fill = if pressed { p.accent_soft } else { p.bg_hover };
+            let border = if pressed {
+                Stroke::new(1.0, p.accent.gamma_multiply(0.5))
             } else {
-                (p.accent, Stroke::new(1.0, p.accent), p.text_on_accent)
+                Stroke::new(1.0, p.border)
             };
-            painter.rect(
-                rect,
-                CornerRadius::same(15),
-                fill,
-                stroke,
-                StrokeKind::Inside,
-            );
-            let drawn = icons
-                .map(|set| paint_centered(painter, set, glyph.icon(), rect, 16.0, fg))
-                .unwrap_or(false);
-            if !drawn {
-                draw_glyph(painter, rect, glyph, fg);
-            }
+            painter.rect(rect, Metrics::RADIUS_SM_C, fill, border, StrokeKind::Inside);
+        }
+        let fg = if !enabled {
+            p.text_muted.gamma_multiply(0.75)
+        } else if pressed {
+            p.accent
+        } else if is_primary && hovered {
+            p.accent_hover
+        } else if is_primary || hovered {
+            p.text_primary
         } else {
-            if hovered || pressed {
-                let fill = if pressed { p.accent_soft } else { p.bg_hover };
-                let border = if pressed {
-                    Stroke::new(1.0, p.accent.gamma_multiply(0.5))
-                } else {
-                    Stroke::new(1.0, p.border)
-                };
-                painter.rect(rect, Metrics::RADIUS_SM_C, fill, border, StrokeKind::Inside);
-            }
-            let fg = if !enabled {
-                p.text_muted.gamma_multiply(0.75)
-            } else if pressed {
-                p.accent
-            } else if hovered {
-                p.text_primary
-            } else {
-                p.text_secondary
-            };
-            let side = if glyph == Glyph::Capture { 16.5 } else { 16.0 };
-            let drawn = icons
-                .map(|set| paint_centered(painter, set, glyph.icon(), rect, side, fg))
-                .unwrap_or(false);
-            if !drawn {
-                draw_glyph(painter, rect, glyph, fg);
-            }
+            p.text_secondary
+        };
+        let side = match glyph {
+            Glyph::Play | Glyph::Pause => 20.0,
+            Glyph::Capture => 16.5,
+            _ => 16.0,
+        };
+        let drawn = icons
+            .map(|set| paint_centered(painter, set, glyph.icon(), rect, side, fg))
+            .unwrap_or(false);
+        if !drawn {
+            draw_glyph(painter, rect, glyph, fg);
         }
 
         if enabled && hit.clicked() {
@@ -381,7 +358,11 @@ fn format_timecode(t: Time) -> String {
 
 fn draw_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: egui::Color32) {
     let c = rect.center();
-    let s = 7.0;
+    let s = if matches!(glyph, Glyph::Play | Glyph::Pause) {
+        8.75
+    } else {
+        7.0
+    };
     match glyph {
         Glyph::Play => {
             painter.add(Shape::convex_polygon(
@@ -395,8 +376,8 @@ fn draw_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: egui::Co
             ));
         }
         Glyph::Pause => {
-            let bar = vec2(2.6, s * 1.8);
-            for dx in [-3.4, 3.4] {
+            let bar = vec2(3.25, s * 1.8);
+            for dx in [-4.25, 4.25] {
                 painter.rect_filled(Rect::from_center_size(pos2(c.x + dx, c.y), bar), 1.0, color);
             }
         }
