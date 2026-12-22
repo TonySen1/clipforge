@@ -194,7 +194,7 @@ fn assemble(
                     "skipping the installer: NSIS (makensis) was not found. \
                      Install it from https://nsis.sourceforge.io/ and re-run `cargo xtask package`."
                 ),
-                Err(err) => println!("installer build failed: {err:#}"),
+                Err(err) => return Err(err.context("installer build failed")),
             }
         }
     }
@@ -240,6 +240,32 @@ fn build_portable_zip(
     Ok(zip_path)
 }
 
+/// NSIS Unicode loads x86 plugins even when packaging a 64-bit app.
+#[cfg(windows)]
+fn build_wizard(root: &Path) -> Result<()> {
+    let compiler = cc::windows_registry::find_tool("i686-pc-windows-msvc", "cl.exe")
+        .context("the installer needs Visual Studio x86 C++ build tools")?;
+    let status = compiler
+        .to_command()
+        .current_dir(root.join("dist"))
+        .args([
+            "/nologo",
+            "/LD",
+            "/O2",
+            "/MT",
+            "/EHsc",
+            "/utf-8",
+            "/std:c++17",
+            "/Fe:ClipWizard.dll",
+        ])
+        .arg(root.join("xtask/src/wizard.cpp"))
+        .status()?;
+    if !status.success() {
+        bail!("installer UI compilation failed");
+    }
+    Ok(())
+}
+
 /// Builds an NSIS installer when `makensis` is on `PATH` (or in the default
 /// install location). Returns `None` when the toolchain is absent so the
 /// portable build still succeeds.
@@ -248,6 +274,8 @@ fn build_installer(root: &Path, out_dir: &Path, version: &str) -> Result<Option<
         return Ok(None);
     };
 
+    #[cfg(windows)]
+    build_wizard(root)?;
     let script_path = root.join("dist").join("clipforge-installer.nsi");
     let installer_path = root
         .join("dist")
@@ -269,16 +297,16 @@ RequestExecutionLevel user
 !include "MUI2.nsh"
 !define MUI_ABORTWARNING
 
-; `MUI_FINISHPAGE_RUN_TEXT` is expanded at define time, before the language
-; tables exist, so it carries a literal bilingual label instead of $(RunApp).
-!define MUI_FINISHPAGE_RUN "$INSTDIR\clipforge.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "启动 ClipForge / Launch ClipForge"
-
-!insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_COMPONENTS
+ManifestDPIAware true
+!addplugindir /x86-unicode "."
+!define CF_VERSION "{version}"
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowDirectory
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE LeaveDirectory
 !insertmacro MUI_PAGE_DIRECTORY
+Page custom ShowUpgrade LeaveUpgrade
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowProgress
 !insertmacro MUI_PAGE_INSTFILES
-!insertmacro MUI_PAGE_FINISH
+Page custom ShowFinish
 
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -288,21 +316,12 @@ RequestExecutionLevel user
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
-LangString SecMain          ${{LANG_SIMPCHINESE}} "ClipForge（必需）"
-LangString SecMain          ${{LANG_ENGLISH}}      "ClipForge (required)"
-LangString SecMainDesc      ${{LANG_SIMPCHINESE}} "程序文件、卸载程序与系统中的应用条目。"
-LangString SecMainDesc      ${{LANG_ENGLISH}}      "Program files, the uninstaller and the system entry."
-LangString SecStartMenu     ${{LANG_SIMPCHINESE}} "开始菜单快捷方式"
-LangString SecStartMenu     ${{LANG_ENGLISH}}      "Start menu shortcuts"
-LangString SecStartMenuDesc ${{LANG_SIMPCHINESE}} "在开始菜单中创建 ClipForge 文件夹，包含启动与卸载。"
-LangString SecStartMenuDesc ${{LANG_ENGLISH}}      "Creates a ClipForge folder in the Start menu with launch and uninstall entries."
-LangString SecDesktop       ${{LANG_SIMPCHINESE}} "桌面快捷方式"
-LangString SecDesktop       ${{LANG_ENGLISH}}      "Desktop shortcut"
-LangString SecDesktopDesc   ${{LANG_SIMPCHINESE}} "在桌面创建 ClipForge 图标（默认不勾选）。"
-LangString SecDesktopDesc   ${{LANG_ENGLISH}}      "Puts a ClipForge icon on the desktop (off by default)."
+{upgrade_check}
 
-Section "$(SecMain)" SecMain
+Section
+  Call CheckClipForgeWritable
   SetOutPath "$INSTDIR"
+  AllowSkipFiles off
   File /r "{src}\*.*"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKCU "Software\ClipForge" "InstallDir" "$INSTDIR"
@@ -312,25 +331,16 @@ Section "$(SecMain)" SecMain
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipForge" "UninstallString" "$INSTDIR\uninstall.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipForge" "NoModify" "1"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipForge" "NoRepair" "1"
-SectionEnd
-
-Section "$(SecStartMenu)" SecStartMenu
   SetShellVarContext current
+  StrCmp $MenuLink 1 0 desktop
   CreateDirectory "$SMPROGRAMS\ClipForge"
   CreateShortcut "$SMPROGRAMS\ClipForge\ClipForge.lnk" "$INSTDIR\clipforge.exe"
   CreateShortcut "$SMPROGRAMS\ClipForge\Uninstall.lnk" "$INSTDIR\uninstall.exe"
-SectionEnd
-
-Section /o "$(SecDesktop)" SecDesktop
-  SetShellVarContext current
+  desktop:
+  StrCmp $DesktopLink 1 0 done
   CreateShortcut "$DESKTOP\ClipForge.lnk" "$INSTDIR\clipforge.exe"
+  done:
 SectionEnd
-
-!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${{SecMain}} "$(SecMainDesc)"
-  !insertmacro MUI_DESCRIPTION_TEXT ${{SecStartMenu}} "$(SecStartMenuDesc)"
-  !insertmacro MUI_DESCRIPTION_TEXT ${{SecDesktop}} "$(SecDesktopDesc)"
-!insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
   Delete "$DESKTOP\ClipForge.lnk"
@@ -342,6 +352,7 @@ Section "Uninstall"
   RMDir /r "$INSTDIR"
 SectionEnd
 "#,
+        upgrade_check = include_str!("upgrade.nsh"),
         out = win(&installer_path),
         src = win(out_dir),
     );
@@ -352,10 +363,10 @@ SectionEnd
         // the installer kept the stock NSIS icon. These must be defined after
         // `!include MUI2.nsh` and before the first page macro.
         let with_icon = script.replace(
-            "!insertmacro MUI_PAGE_WELCOME",
+            "!insertmacro MUI_PAGE_DIRECTORY",
             &format!(
                 "!define MUI_ICON \"{icon}\"\n!define MUI_UNICON \"{icon}\"\n\
-                 !insertmacro MUI_PAGE_WELCOME",
+                 !insertmacro MUI_PAGE_DIRECTORY",
                 icon = win(&icon)
             ),
         );

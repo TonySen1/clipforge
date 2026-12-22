@@ -12,3 +12,6 @@ usvg = "0.50"
 tiny-skia = "0.12"
 image = { version = "0.25", default-features = false, features = ["png"] }
 ico = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+cc = "1"

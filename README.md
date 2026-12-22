@@ -208,8 +208,11 @@ clipforge-<version>-<target>-slim.zip         精简版免安装包
 找不到 FFmpeg 构建时只产出精简版，并打印一条警告。
 
 安装包由 `xtask` 生成 NSIS 脚本后调用 `makensis`，安装到 `%LOCALAPPDATA%\Programs\ClipForge`，
-普通用户权限即可。安装向导里「开始菜单快捷方式」默认勾选，「桌面快捷方式」默认不勾选，
-安装完成页可选择立即启动。
+普通用户权限即可。安装目录和快捷方式在同一页设置，默认创建开始菜单快捷方式，桌面快捷方式可选。
+升级时如果旧版仍在运行，先完成导出并保留需要的内容，再点「关闭 ClipForge 并继续安装」。
+也可以手动退出后点「重试」。安装完成后，点击「启动 ClipForge」打开软件并退出向导，或点击「完成」直接退出向导。
+
+构建安装包需安装 NSIS 3 和 Visual Studio 的 MSVC x86/x64 C++ 工具。向导插件按 NSIS 的 x86 架构编译，应用本身仍为 64 位。
 
 完整版把 FFmpeg 复制到 `bin/`：打包脚本会从 `CLIPFORGE_FFMPEG_DIR`、`vendor/ffmpeg/bin`
 或 `C:\tools\ffmpeg\bin` 里找一份构建，只复制 `ffmpeg.exe`、`ffprobe.exe` 与所需的
