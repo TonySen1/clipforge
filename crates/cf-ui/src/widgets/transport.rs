@@ -1,8 +1,8 @@
 //! Playback transport bar.
 //!
-//! Uses the unified 64 px UI icon set so transport controls match the toolbar
-//! and timeline in stroke weight, corner radii and optical balance, with clean
-//! geometric fallbacks if textures are absent.
+//! Full-width studio transport strip separating the preview viewport from the
+//! timeline: unboxed tabular timecode on the left, balanced playback controls
+//! centered optically, and a clean speaker + volume slider on the right.
 
 use crate::icons::{paint_centered, Icon, IconSet};
 use crate::theme::{Metrics, Palette};
@@ -75,13 +75,22 @@ pub fn transport(
     let idle = p.text_muted;
 
     let row = ui.available_rect_before_wrap();
-    let height = row.height().clamp(28.0, Metrics::TRANSPORT_HEIGHT);
+    let height = row.height().clamp(34.0, Metrics::TRANSPORT_HEIGHT);
     let bar = Rect::from_min_size(row.min, vec2(row.width(), height));
 
     let response = ui.allocate_rect(bar, Sense::hover());
     let painter = ui.painter();
 
-    // --- timecode pill, left aligned -----------------------------------
+    // Dedicated transport strip surface with a clean 1 px top hairline.
+    painter.rect_filled(bar, 0.0, p.bg_panel);
+    painter.line_segment(
+        [bar.left_top(), bar.right_top()],
+        Stroke::new(1.0, p.divider),
+    );
+
+    const PAD_X: f32 = 16.0;
+
+    // --- timecode readout, left aligned (unboxed tabular monospace) -----
     let time_color = if enabled { active } else { idle };
     let position_text = painter.layout_no_wrap(
         format_timecode(position),
@@ -95,49 +104,33 @@ pub fn transport(
         idle,
     );
 
-    let tc_inner_w = position_text.size().x + slash_text.size().x + duration_text.size().x + 14.0;
-    let tc_pill = Rect::from_min_size(
-        pos2(bar.left() + 2.0, bar.center().y - 13.0),
-        vec2(tc_inner_w + 20.0, 26.0),
-    );
-    painter.rect(
-        tc_pill,
-        Metrics::RADIUS_SM_C,
-        p.bg_sunken,
-        Stroke::new(1.0, p.divider),
-        StrokeKind::Inside,
-    );
-
-    let mut x = tc_pill.left() + 10.0;
+    let mut x = bar.left() + PAD_X;
     painter.galley(
-        pos2(x, tc_pill.center().y - position_text.size().y * 0.5),
+        pos2(x, bar.center().y - position_text.size().y * 0.5),
         position_text.clone(),
         time_color,
     );
     x += position_text.size().x + 7.0;
     painter.galley(
-        pos2(x, tc_pill.center().y - slash_text.size().y * 0.5),
+        pos2(x, bar.center().y - slash_text.size().y * 0.5),
         slash_text.clone(),
         idle,
     );
     x += slash_text.size().x + 7.0;
     painter.galley(
-        pos2(x, tc_pill.center().y - duration_text.size().y * 0.5),
+        pos2(x, bar.center().y - duration_text.size().y * 0.5),
         duration_text.clone(),
         idle,
     );
 
     // --- transport cluster, horizontally centered ----------------------
-    const STEP_W: f32 = 30.0;
-    const PLAY_W: f32 = 42.0;
-    const PLAY_H: f32 = 30.0;
+    const STEP_W: f32 = 28.0;
+    const PLAY_D: f32 = 32.0;
     const BTN_H: f32 = 28.0;
-    const GAP: f32 = 4.0;
-    const SEP_W: f32 = 16.0;
+    const GAP: f32 = 6.0;
+    const SEP_W: f32 = 18.0;
 
-    // Keep Prev / Play / Next centered symmetrically around the frame midpoint,
-    // with Capture cleanly separated to the right of Next.
-    let core_w = STEP_W + GAP + PLAY_W + GAP + STEP_W;
+    let core_w = STEP_W + GAP + PLAY_D + GAP + STEP_W;
     let core_left = bar.center().x - core_w * 0.5;
 
     let prev_rect = Rect::from_min_size(
@@ -145,8 +138,8 @@ pub fn transport(
         vec2(STEP_W, BTN_H),
     );
     let play_rect = Rect::from_min_size(
-        pos2(prev_rect.right() + GAP, bar.center().y - PLAY_H * 0.5),
-        vec2(PLAY_W, PLAY_H),
+        pos2(prev_rect.right() + GAP, bar.center().y - PLAY_D * 0.5),
+        vec2(PLAY_D, PLAY_D),
     );
     let next_rect = Rect::from_min_size(
         pos2(play_rect.right() + GAP, bar.center().y - BTN_H * 0.5),
@@ -158,11 +151,10 @@ pub fn transport(
         vec2(STEP_W, BTN_H),
     );
 
-    // Subtle divider between playback cluster and capture button.
     painter.line_segment(
         [
-            pos2(sep_x, bar.center().y - 8.0),
-            pos2(sep_x, bar.center().y + 8.0),
+            pos2(sep_x, bar.center().y - 7.0),
+            pos2(sep_x, bar.center().y + 7.0),
         ],
         Stroke::new(1.0, p.divider),
     );
@@ -211,36 +203,55 @@ pub fn transport(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        if !is_primary && (hovered || pressed) {
-            let fill = if pressed { p.accent_soft } else { p.bg_hover };
-            let border = if pressed {
-                Stroke::new(1.0, p.accent.gamma_multiply(0.5))
+        if is_primary {
+            // Tactile circular studio button: elevated neutral surface at rest,
+            // soft accent ring when playing — never competes with the toolbar CTA.
+            let (fill, ring) = if !enabled {
+                (p.bg_base, Stroke::new(1.0, p.divider))
+            } else if playing {
+                (
+                    p.accent_soft,
+                    Stroke::new(1.0, p.accent.gamma_multiply(0.75)),
+                )
+            } else if pressed {
+                (p.bg_sunken, Stroke::new(1.0, p.border_strong))
+            } else if hovered {
+                (p.bg_hover, Stroke::new(1.0, p.border_strong))
             } else {
-                Stroke::new(1.0, p.border)
+                (p.bg_elevated, Stroke::new(1.0, p.border))
             };
-            painter.rect(rect, Metrics::RADIUS_SM_C, fill, border, StrokeKind::Inside);
+            painter.circle(rect.center(), rect.height() * 0.5, fill, ring);
+        } else if hovered || pressed {
+            let fill = if pressed { p.accent_soft } else { p.bg_hover };
+            painter.rect_filled(rect, Metrics::RADIUS_SM_C, fill);
         }
+
         let fg = if !enabled {
-            p.text_muted.gamma_multiply(0.75)
-        } else if pressed {
+            p.text_muted.gamma_multiply(0.65)
+        } else if (is_primary && playing) || pressed {
             p.accent
-        } else if is_primary && hovered {
-            p.accent_hover
         } else if is_primary || hovered {
             p.text_primary
         } else {
             p.text_secondary
         };
+
         let side = match glyph {
-            Glyph::Play | Glyph::Pause => 20.0,
-            Glyph::Capture => 16.5,
-            _ => 16.0,
+            Glyph::Play | Glyph::Pause => 15.5,
+            Glyph::Capture => 16.0,
+            _ => 15.5,
+        };
+        // Optically center the play triangle inside the circle.
+        let icon_rect = if glyph == Glyph::Play {
+            rect.translate(vec2(1.2, 0.0))
+        } else {
+            rect
         };
         let drawn = icons
-            .map(|set| paint_centered(painter, set, glyph.icon(), rect, side, fg))
+            .map(|set| paint_centered(painter, set, glyph.icon(), icon_rect, side, fg))
             .unwrap_or(false);
         if !drawn {
-            draw_glyph(painter, rect, glyph, fg);
+            draw_glyph(painter, icon_rect, glyph, fg);
         }
 
         if enabled && hit.clicked() {
@@ -248,57 +259,19 @@ pub fn transport(
         }
     }
 
-    // --- volume slider + mute, right aligned ---------------------------
-    let slider_width = 88.0;
+    // --- mute button + volume slider, right aligned --------------------
+    let slider_width = 84.0;
+    let slider_rect = Rect::from_min_size(
+        pos2(bar.right() - PAD_X - slider_width, bar.center().y - 1.5),
+        vec2(slider_width, 3.0),
+    );
     let mute_rect = Rect::from_min_size(
-        pos2(bar.right() - STEP_W - 2.0, bar.center().y - BTN_H * 0.5),
+        pos2(
+            slider_rect.left() - STEP_W - 8.0,
+            bar.center().y - BTN_H * 0.5,
+        ),
         vec2(STEP_W, BTN_H),
     );
-
-    let slider_rect = Rect::from_min_size(
-        pos2(mute_rect.left() - slider_width - 10.0, bar.center().y - 2.0),
-        vec2(slider_width, 4.0),
-    );
-    let slider = ui.interact(
-        slider_rect.expand2(vec2(0.0, 9.0)),
-        ui.scope_id().with("transport_volume"),
-        Sense::click_and_drag(),
-    );
-    if slider.hovered() || slider.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-
-    // Track and filled portion: muted visibly dims the slider to text_muted.
-    let fill_color = if muted {
-        p.text_muted.gamma_multiply(0.6)
-    } else if slider.hovered() || slider.dragged() {
-        p.accent_hover
-    } else {
-        p.accent
-    };
-    painter.rect_filled(slider_rect, CornerRadius::same(2), p.border);
-    let fill_w = slider_rect.width() * volume.clamp(0.0, 1.0);
-    if fill_w > 0.0 {
-        painter.rect_filled(
-            Rect::from_min_size(slider_rect.min, vec2(fill_w, slider_rect.height())),
-            CornerRadius::same(2),
-            fill_color,
-        );
-    }
-    let knob_x = slider_rect.left() + fill_w;
-    let knob_r = if slider.hovered() || slider.dragged() {
-        5.5
-    } else {
-        4.5
-    };
-    painter.circle_filled(pos2(knob_x, slider_rect.center().y), knob_r, fill_color);
-
-    if slider.dragged() || slider.clicked() {
-        if let Some(pos) = slider.interact_pointer_pos() {
-            let ratio = ((pos.x - slider_rect.left()) / slider_rect.width()).clamp(0.0, 1.0);
-            action = Some(TransportAction::Volume(ratio));
-        }
-    }
 
     let mute_hit = ui
         .interact(
@@ -314,13 +287,7 @@ pub fn transport(
         } else {
             p.bg_hover
         };
-        painter.rect(
-            mute_rect,
-            Metrics::RADIUS_SM_C,
-            fill,
-            Stroke::new(1.0, p.border),
-            StrokeKind::Inside,
-        );
+        painter.rect_filled(mute_rect, Metrics::RADIUS_SM_C, fill);
     }
 
     let vol_glyph = if muted { Glyph::Muted } else { Glyph::Volume };
@@ -332,13 +299,64 @@ pub fn transport(
         p.text_secondary
     };
     let drawn = icons
-        .map(|set| paint_centered(painter, set, vol_glyph.icon(), mute_rect, 17.5, vol_color))
+        .map(|set| paint_centered(painter, set, vol_glyph.icon(), mute_rect, 16.5, vol_color))
         .unwrap_or(false);
     if !drawn {
         draw_glyph(painter, mute_rect, vol_glyph, vol_color);
     }
     if mute_hit.clicked() {
         action = Some(TransportAction::MuteToggle);
+    }
+
+    let slider = ui.interact(
+        slider_rect.expand2(vec2(4.0, 10.0)),
+        ui.scope_id().with("transport_volume"),
+        Sense::click_and_drag(),
+    );
+    let slider_active = slider.hovered() || slider.dragged();
+    if slider_active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    // Subtle neutral track at rest, shifting to accent on interaction so the
+    // slider stays quiet until touched.
+    let fill_color = if muted {
+        p.text_muted.gamma_multiply(0.5)
+    } else if slider_active {
+        p.accent
+    } else {
+        p.text_secondary
+    };
+    painter.rect_filled(slider_rect, CornerRadius::same(2), p.border);
+    let fill_w = slider_rect.width() * volume.clamp(0.0, 1.0);
+    if fill_w > 0.0 {
+        painter.rect_filled(
+            Rect::from_min_size(slider_rect.min, vec2(fill_w, slider_rect.height())),
+            CornerRadius::same(2),
+            fill_color,
+        );
+    }
+    let knob_x = slider_rect.left() + fill_w;
+    let knob_r = if slider_active { 5.2 } else { 4.2 };
+    let knob_fill = if muted {
+        p.text_muted
+    } else if slider_active {
+        p.accent_hover
+    } else {
+        p.text_primary
+    };
+    painter.circle_filled(
+        pos2(knob_x, slider_rect.center().y + 0.5),
+        knob_r,
+        p.shadow.gamma_multiply(0.45),
+    );
+    painter.circle_filled(pos2(knob_x, slider_rect.center().y), knob_r, knob_fill);
+
+    if slider.dragged() || slider.clicked() {
+        if let Some(pos) = slider.interact_pointer_pos() {
+            let ratio = ((pos.x - slider_rect.left()) / slider_rect.width()).clamp(0.0, 1.0);
+            action = Some(TransportAction::Volume(ratio));
+        }
     }
 
     let _ = response;
@@ -359,9 +377,9 @@ fn format_timecode(t: Time) -> String {
 fn draw_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: egui::Color32) {
     let c = rect.center();
     let s = if matches!(glyph, Glyph::Play | Glyph::Pause) {
-        8.75
+        7.5
     } else {
-        7.0
+        6.5
     };
     match glyph {
         Glyph::Play => {
@@ -376,8 +394,8 @@ fn draw_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: egui::Co
             ));
         }
         Glyph::Pause => {
-            let bar = vec2(3.25, s * 1.8);
-            for dx in [-4.25, 4.25] {
+            let bar = vec2(3.0, s * 1.75);
+            for dx in [-3.8, 3.8] {
                 painter.rect_filled(Rect::from_center_size(pos2(c.x + dx, c.y), bar), 1.0, color);
             }
         }

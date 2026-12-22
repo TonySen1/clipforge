@@ -1,8 +1,18 @@
-# ClipForge
+<h1 align="center">ClipForge</h1>
 
-拖入视频，即刻无损剪切。用 Rust + egui 写的 Windows 桌面视频剪辑工具。
+<p align="center">
+  <a href="https://github.com/TonySen1/clipforge/stargazers"><img src="https://img.shields.io/github/stars/TonySen1/clipforge?style=flat&cacheSeconds=1800&label=Stars&color=cfffcf&labelColor=15181e" alt="Stars"></a>
+  <a href="https://github.com/TonySen1/clipforge/pulls?q=is%3Amerged"><img src="https://img.shields.io/github/issues-search?query=repo%3ATonySen1%2Fclipforge%20is%3Apr%20is%3Amerged&style=flat&cacheSeconds=1800&label=Merged%20PRs&color=cfffcf&labelColor=15181e" alt="Merged PRs"></a>
+  <a href="https://github.com/TonySen1/clipforge/network/members"><img src="https://img.shields.io/github/forks/TonySen1/clipforge?style=flat&cacheSeconds=1800&label=Forks&color=cfffcf&labelColor=15181e" alt="Forks"></a>
+  <a href="https://github.com/TonySen1/clipforge/graphs/contributors"><img src="https://img.shields.io/github/contributors/TonySen1/clipforge?style=flat&cacheSeconds=1800&label=Contributors&color=cfffcf&labelColor=15181e" alt="Contributors"></a>
+  <a href="https://github.com/TonySen1/clipforge/releases"><img src="https://img.shields.io/github/downloads/TonySen1/clipforge/total?style=flat&cacheSeconds=1800&label=Downloads&color=cfffcf&labelColor=15181e" alt="Downloads"></a>
+</p>
 
-![ClipForge 主界面](docs/screenshots/main-v0.1.9.png)
+<p align="center">拖入视频，即刻无损剪切。用 Rust + egui 写的 Windows 桌面视频剪辑工具。</p>
+
+![ClipForge 空项目与视频导入界面](assets/clipforge.png)
+
+![ClipForge 视频预览、媒体详情与剪辑时间线](assets/clipforge-editor.png)
 
 ## 技术栈
 
@@ -24,7 +34,7 @@
 
 - 拖入视频或通过「打开方式」启动，读取基础信息后即可预览和编辑。关键帧索引和缩略图在后台生成，无损导出需等待索引完成。
 - 预览播放带声音，音频作为主时钟；逐帧步进（快速 seek 与帧精确 seek 两种）
-- 四档预览画质（1/4、1/3、1/2、1:1），降低档位让拖动和播放更流畅
+- 在时间线右上角「缩放」左侧切换预览画质（1/4、1/3、1/2、1:1），不影响导出分辨率。
 - **截图**：播放按钮旁的相机按钮把当前帧存成图片，始终按源视频原分辨率输出。
   默认存到视频同目录，命名为 `<原名><后缀>.png`（如 `Main Edit.mp4` → `Main Edit-poster.png`）；
   后缀与 PNG/JPG 在设置页可改，重名会自动加 `-2`、`-3`
@@ -51,7 +61,7 @@
 
 - 简体中文 / English 双语，均即时生效并持久化
 - **主题**：工具栏右侧一个按钮显示当前模式，点击在浅色 → 深色 → 跟随系统之间循环，即时生效并持久化
-- **图标工具栏**：导入、导出、设置、关于均为图标按钮，悬停显示说明
+- **窗口操作** 可拖动顶部的 ClipForge 标志或工具栏空白区域移动窗口，双击可最大化或还原。
 - 缺失 FFmpeg 时显示排查卡片而非崩溃；状态栏显示引擎版本、来源与许可
 - **检查更新**：启动约 6 秒后静默检查，发现新版仅在状态栏提示。点击「有新版本」或「关于」中的「下载更新」后，
   后台下载 Windows 安装包，核对大小和 SHA-256 后打开安装向导。是否继续安装由用户决定。便携版也会打开安装向导。
@@ -100,7 +110,7 @@
 | M | 与相邻片段合并 |
 | Delete / Backspace | 删除所选片段 |
 | Ctrl+Z / Ctrl+Shift+Z | 撤销 / 重做 |
-| ← / → | 默认逐帧后退 / 前进，可在「设置 → 左右方向键 → 按秒跳转」输入 1–3600 秒 |
+| ← / → | 默认逐帧后退 / 前进，可在「设置 → 方向键步进 → 按秒跳转」输入 1–3600 秒 |
 | Shift+← / → | 默认每次移动 1 秒，启用按秒跳转后改为逐帧移动 |
 | ↑ / ↓ | 跳到当前片段的首帧 / 尾帧 |
 | Ctrl+E | 打开导出对话框 |

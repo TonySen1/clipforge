@@ -8,6 +8,8 @@ mod export;
 mod frame_cache;
 mod import;
 mod preview;
+#[cfg(windows)]
+mod title_bar;
 mod update;
 mod win_dpi;
 
@@ -28,6 +30,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ClipForge")
+            .with_decorations(!cfg!(windows))
             .with_inner_size([1280.0, 840.0])
             .with_min_inner_size(win_dpi::MIN_WINDOW_SIZE)
             .with_icon(load_icon()),

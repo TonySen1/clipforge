@@ -5,17 +5,15 @@
 //! only land on keyframes, so the UI shows what will *actually* be cut before
 //! the user commits, instead of silently producing a different clip.
 
+use super::layout::{card, field_style, header, modal, row_divider, simple_row};
 use crate::i18n::tr;
 use crate::theme::{Metrics, Palette};
-use crate::widgets::controls::{primary_button, subtle_button};
+use crate::widgets::controls::{primary_button, section_label, segmented, subtle_button};
 use cf_core::media::export::{
     format_drift, CompatReport, EncoderSpeed, ExportBlocker, ExportMode, LosslessPlan, PrecisePlan,
 };
 use cf_core::time::Time;
-use egui::{
-    load::SizedTexture, Align, Color32, Context, Frame, Id, Image, Margin, Modal, RichText, Stroke,
-    TextureHandle, Ui,
-};
+use egui::{Align, Context, Frame, Id, Margin, RichText, Stroke, Ui};
 
 /// What the dialog asks the app to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -104,102 +102,38 @@ pub struct RunningState {
     pub cancelling: bool,
 }
 
-pub fn show(
-    ctx: &Context,
-    p: &Palette,
-    logo: Option<&TextureHandle>,
-    state: &mut ExportDialogState<'_>,
-    version: &str,
-) -> ExportAction {
+pub fn show(ctx: &Context, p: &Palette, state: &mut ExportDialogState<'_>) -> ExportAction {
     let mut action = ExportAction::None;
-
-    let frame = Frame::new()
-        .fill(p.bg_elevated)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(Metrics::RADIUS_LG_C)
-        .inner_margin(Margin::same(22))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 8],
-            blur: 28,
-            spread: 0,
-            color: p.shadow,
-        });
-
-    let response = Modal::new(Id::unique("clipforge_export"))
-        .frame(frame)
-        .backdrop_color(super::about::backdrop_color(p))
-        .show(ctx, |ui| {
-            let running = state.running.clone();
-
-            // While a job runs the dialog only needs to show progress, so it
-            // drops to a narrow card instead of a mostly-empty settings page.
-            ui.set_width(if running.is_some() { 380.0 } else { 460.0 });
-
-            ui.horizontal(|ui| {
-                if let Some(tex) = logo {
-                    let size = if running.is_some() {
-                        egui::vec2(22.0, 22.0)
-                    } else {
-                        egui::vec2(30.0, 30.0)
-                    };
-                    ui.add(Image::from_texture(SizedTexture::new(tex.id(), size)));
-                }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    if running.is_some() {
-                        ui.label(
-                            RichText::new(
-                                if state.running.as_ref().is_some_and(|r| r.cancelling) {
-                                    tr("export.cancelling").to_string()
-                                } else {
-                                    tr("export.exporting").to_string()
-                                },
-                            )
-                            .size(14.0)
-                            .strong()
-                            .color(p.text_primary),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(tr("export.title"))
-                                .size(18.0)
-                                .strong()
-                                .color(p.text_primary),
-                        );
-                        ui.label(
-                            RichText::new(format!("{} {version}", tr("about.version")))
-                                .size(10.5)
-                                .color(p.text_muted),
-                        );
-                    }
-                });
-            });
-
-            ui.add_space(if running.is_some() { 10.0 } else { 14.0 });
-            if running.is_none() {
-                divider(ui, p);
-                ui.add_space(12.0);
-            }
-
-            if let Some(running) = &running {
-                running_body(ui, p, running, &mut action);
+    let response = modal(Id::unique("clipforge_export"), p).show(ctx, |ui| {
+        if let Some(running) = &state.running {
+            let title = if running.cancelling {
+                tr("export.cancelling")
             } else {
-                setup_body(ui, p, state, &mut action);
+                tr("export.exporting")
+            };
+            // Closing the progress view hides it without cancelling the job.
+            if header(ui, p, &title, &tr("export.hide")) {
+                action = ExportAction::Close;
             }
-
-            ui.add_space(if running.is_some() { 10.0 } else { 16.0 });
-            if running.is_none() {
-                divider(ui, p);
-                ui.add_space(10.0);
+            card(ui, p, |ui| running_body(ui, p, running));
+        } else {
+            if header(ui, p, &tr("export.title"), &tr("export.close")) {
+                action = ExportAction::Close;
             }
-
-            footer(ui, p, state, &mut action);
-        });
-
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 162.0).clamp(180.0, 600.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    setup_body(ui, p, state, &mut action);
+                });
+        }
+        ui.add_space(16.0);
+        footer(ui, p, state, &mut action);
+    });
     if response.should_close() && state.running.is_none() {
-        action = ExportAction::Close;
+        return ExportAction::Close;
     }
-
     action
 }
 
@@ -209,122 +143,91 @@ fn setup_body(
     state: &mut ExportDialogState<'_>,
     action: &mut ExportAction,
 ) {
-    // --- destination ----------------------------------------------------
-    ui.label(
-        RichText::new(tr("export.output"))
-            .size(11.0)
-            .strong()
-            .color(p.text_muted),
-    );
-    ui.add_space(4.0);
-
-    // Editable path: users often want to rename the file or retarget the
-    // folder without opening a native dialog.
-    let mut edited = false;
-    ui.horizontal(|ui| {
-        let response = ui.add_sized(
-            [320.0, 26.0],
-            egui::TextEdit::singleline(state.output_text)
-                .font(egui::TextStyle::Monospace)
-                .text_color(p.text_secondary)
-                .hint_text(tr("export.no_output"))
-                .margin(Margin::symmetric(8, 5)),
+    section_label(ui, p, &tr("export.output"));
+    card(ui, p, |ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 30.0),
+            egui::Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if subtle_button(ui, p, tr("export.browse")).clicked() {
+                    *action = ExportAction::Browse;
+                }
+                // Let the localized button size itself first, then fill the remaining width.
+                field_style(ui, p);
+                let response = ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::TextEdit::singleline(state.output_text)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .hint_text(tr("export.no_output"))
+                        .margin(Margin::symmetric(10, 7)),
+                );
+                if *action == ExportAction::None
+                    && (response.lost_focus()
+                        || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                {
+                    *action = ExportAction::OutputEdited;
+                }
+            },
         );
-
-        // Commit on blur or Enter so every keystroke does not re-plan.
-        let committed = response.lost_focus()
-            || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-        if committed {
-            edited = true;
-        }
-
-        if subtle_button(ui, p, tr("export.browse")).clicked() {
-            *action = ExportAction::Browse;
-        }
+        row_divider(ui, p);
+        simple_row(ui, p, &tr("export.container"), |ui| {
+            let mut selected = ContainerChoice::ALL
+                .into_iter()
+                .find(|c| state.output.is_some_and(|path| c.matches(path)));
+            let options = ContainerChoice::ALL.map(|c| (Some(c), c.label().to_ascii_uppercase()));
+            if segmented(ui, p, &mut selected, &options) {
+                if let Some(choice) = selected {
+                    *action = ExportAction::SetContainer(choice);
+                }
+            }
+        });
     });
 
-    if edited {
-        *action = ExportAction::OutputEdited;
-    }
-
-    // Container shortcuts: rewriting the extension is the common case, and
-    // picking it here also keeps the encoder choice in sync.
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.add_space(10.0);
+    section_label(ui, p, &tr("export.mode"));
+    card(ui, p, |ui| {
+        let mut mode = state.mode;
+        let modes = ExportMode::ALL.map(|m| (m, tr(m.i18n_key())));
+        if segmented(ui, p, &mut mode, &modes) {
+            *action = ExportAction::SetMode(mode);
+        }
+        ui.add_space(7.0);
         ui.label(
-            RichText::new(tr("export.container"))
-                .size(10.5)
+            RichText::new(tr(mode.hint_key()))
+                .size(11.5)
                 .color(p.text_muted),
         );
-        for choice in ContainerChoice::ALL {
-            let selected = state
-                .output
-                .map(|path| choice.matches(path))
-                .unwrap_or(false);
-            if container_chip(ui, p, selected, choice.label()).clicked() && !selected {
-                *action = ExportAction::SetContainer(choice);
-            }
-        }
-    });
-
-    ui.add_space(14.0);
-
-    // --- mode -----------------------------------------------------------
-    ui.label(
-        RichText::new(tr("export.mode"))
-            .size(11.0)
-            .strong()
-            .color(p.text_muted),
-    );
-    ui.add_space(4.0);
-
-    ui.horizontal(|ui| {
-        for mode in ExportMode::ALL {
-            let selected = state.mode == mode;
-            if mode_chip(ui, p, selected, &tr(mode.i18n_key())).clicked() && !selected {
-                *action = ExportAction::SetMode(mode);
-            }
-        }
-    });
-
-    ui.add_space(6.0);
-    Frame::new()
-        .fill(p.accent_soft)
-        .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.5)))
-        .corner_radius(Metrics::RADIUS_SM_C)
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
+        if let (ExportMode::Precise, Some(plan)) = (state.mode, state.precise) {
+            row_divider(ui, p);
+            simple_row(ui, p, &tr("export.speed_label"), |ui| {
+                let mut speed = plan.settings.speed;
+                let options = EncoderSpeed::ALL.map(|s| (s, tr(s.i18n_key())));
+                if segmented(ui, p, &mut speed, &options) {
+                    *action = ExportAction::SetSpeed(speed);
+                }
+            });
+            ui.add_space(4.0);
             ui.label(
-                RichText::new(tr(state.mode.hint_key()))
-                    .size(10.5)
-                    .color(p.text_secondary),
+                RichText::new(tr(plan.settings.speed.hint_key()))
+                    .size(11.5)
+                    .color(p.text_muted),
             );
-        });
+        }
+    });
 
-    ui.add_space(14.0);
-
-    // --- plan details ---------------------------------------------------
-    match state.mode {
-        ExportMode::Lossless => match state.plan {
-            Some(plan) => plan_body(ui, p, plan),
-            None => {
-                ui.label(
-                    RichText::new(tr("export.no_selection"))
-                        .size(12.0)
-                        .color(p.text_muted),
-                );
-            }
-        },
-        ExportMode::Precise => match state.precise {
-            Some(plan) => precise_body(ui, p, plan, action),
-            None => {
-                ui.label(
-                    RichText::new(tr("export.no_selection"))
-                        .size(12.0)
-                        .color(p.text_muted),
-                );
-            }
-        },
+    ui.add_space(10.0);
+    match (state.mode, state.plan, state.precise) {
+        (ExportMode::Lossless, Some(plan), _) => plan_body(ui, p, plan),
+        (ExportMode::Precise, _, Some(plan)) => precise_body(ui, p, plan),
+        _ if state.blocker.is_none() => {
+            ui.label(
+                RichText::new(tr("export.no_selection"))
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
+        }
+        _ => {}
     }
 
     if let Some(blocker) = &state.blocker {
@@ -332,9 +235,10 @@ fn setup_body(
         Frame::new()
             .fill(p.bg_sunken)
             .stroke(Stroke::new(1.0, p.error))
-            .corner_radius(Metrics::RADIUS_SM_C)
-            .inner_margin(Margin::symmetric(10, 8))
+            .corner_radius(Metrics::RADIUS_MD_C)
+            .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(tr("export.cannot_export"))
                         .size(11.5)
@@ -343,7 +247,7 @@ fn setup_body(
                 );
                 ui.label(
                     RichText::new(tr(blocker.i18n_key()))
-                        .size(11.0)
+                        .size(12.0)
                         .color(p.text_secondary),
                 );
 
@@ -353,7 +257,7 @@ fn setup_body(
                     for line in details.iter().take(6) {
                         ui.label(
                             RichText::new(line)
-                                .size(10.0)
+                                .size(12.0)
                                 .monospace()
                                 .color(p.text_muted),
                         );
@@ -361,7 +265,7 @@ fn setup_body(
                     if details.len() > 6 {
                         ui.label(
                             RichText::new(format!("+{}", details.len() - 6))
-                                .size(10.0)
+                                .size(12.0)
                                 .color(p.text_muted),
                         );
                     }
@@ -369,17 +273,10 @@ fn setup_body(
 
                 // The incompatibility card is the one place where a different
                 // mode is a genuine fix, so offer it inline.
-                if matches!(blocker, ExportBlocker::IncompatibleSegments(_))
-                    && state.mode == ExportMode::Lossless
-                {
-                    ui.add_space(8.0);
-                    if subtle_button(ui, p, tr("export.switch_precise")).clicked() {
-                        *action = ExportAction::SwitchToPrecise;
-                    }
-                }
-
-                if matches!(blocker, ExportBlocker::TimelineHasGaps)
-                    && state.mode == ExportMode::Lossless
+                if matches!(
+                    blocker,
+                    ExportBlocker::IncompatibleSegments(_) | ExportBlocker::TimelineHasGaps
+                ) && state.mode == ExportMode::Lossless
                 {
                     ui.add_space(8.0);
                     if subtle_button(ui, p, tr("export.switch_precise")).clicked() {
@@ -394,9 +291,10 @@ fn setup_body(
         Frame::new()
             .fill(p.bg_sunken)
             .stroke(Stroke::new(1.0, p.error))
-            .corner_radius(Metrics::RADIUS_SM_C)
-            .inner_margin(Margin::symmetric(10, 8))
+            .corner_radius(Metrics::RADIUS_MD_C)
+            .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(tr("export.failed"))
                         .size(11.5)
@@ -405,7 +303,7 @@ fn setup_body(
                 );
                 ui.label(
                     RichText::new(error)
-                        .size(10.5)
+                        .size(11.5)
                         .monospace()
                         .color(p.text_secondary),
                 );
@@ -417,7 +315,7 @@ fn setup_body(
             ui.add_space(8.0);
             egui::CollapsingHeader::new(
                 RichText::new(tr("export.details"))
-                    .size(11.0)
+                    .size(12.0)
                     .color(p.text_muted),
             )
             .id_salt("export_log")
@@ -433,7 +331,7 @@ fn setup_body(
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(log)
-                                        .size(10.0)
+                                        .size(12.0)
                                         .monospace()
                                         .color(p.text_muted),
                                 );
@@ -444,36 +342,43 @@ fn setup_body(
     }
 }
 
-fn plan_body(ui: &mut Ui, p: &Palette, plan: &LosslessPlan) {
-    ui.label(
-        RichText::new(tr("export.cut_points"))
-            .size(11.0)
-            .strong()
-            .color(p.text_muted),
-    );
-    ui.add_space(4.0);
+fn summary(ui: &mut Ui, p: &Palette, title: &str, fields: &[(&'static str, String)]) {
+    section_label(ui, p, title);
+    card(ui, p, |ui| {
+        ui.columns(fields.len(), |cols| {
+            for (col, (key, value)) in cols.iter_mut().zip(fields) {
+                col.label(RichText::new(tr(key)).size(11.5).color(p.text_muted));
+                col.add_space(4.0);
+                col.label(RichText::new(value).size(13.5).color(p.text_primary));
+            }
+        });
+    });
+}
 
-    kv(ui, p, &tr("export.real_in"), &plan.real_start.to_string());
-    kv(ui, p, &tr("export.real_out"), &plan.real_end.to_string());
-    kv(
+fn plan_body(ui: &mut Ui, p: &Palette, plan: &LosslessPlan) {
+    summary(
         ui,
         p,
-        &tr("export.real_duration"),
-        &plan.real_duration.to_string(),
+        &tr("export.cut_points"),
+        &[
+            ("export.real_in", plan.real_start.to_string()),
+            ("export.real_out", plan.real_end.to_string()),
+            ("export.real_duration", plan.real_duration.to_string()),
+        ],
     );
-
     let drifted = plan.start_drift.micros() != 0 || plan.end_drift.micros() != 0;
     if drifted {
         ui.add_space(8.0);
         Frame::new()
             .fill(p.bg_sunken)
             .stroke(Stroke::new(1.0, p.warning.gamma_multiply(0.7)))
-            .corner_radius(Metrics::RADIUS_SM_C)
-            .inner_margin(Margin::symmetric(10, 8))
+            .corner_radius(Metrics::RADIUS_MD_C)
+            .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(tr("export.drift_warning"))
-                        .size(11.0)
+                        .size(12.0)
                         .strong()
                         .color(p.warning),
                 );
@@ -485,7 +390,7 @@ fn plan_body(ui: &mut Ui, p: &Palette, plan: &LosslessPlan) {
                         tr("export.drift_out"),
                         format_drift(plan.end_drift),
                     ))
-                    .size(10.5)
+                    .size(11.5)
                     .monospace()
                     .color(p.text_secondary),
                 );
@@ -493,148 +398,37 @@ fn plan_body(ui: &mut Ui, p: &Palette, plan: &LosslessPlan) {
     }
 }
 
-/// Small button used for the container shortcuts under the path field.
-fn container_chip(ui: &mut Ui, p: &Palette, selected: bool, label: &str) -> egui::Response {
-    let fill = if selected {
-        p.accent_soft
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if selected {
-        Stroke::new(1.0, p.accent)
-    } else {
-        Stroke::new(1.0, p.border)
-    };
-    let text = if selected { p.accent } else { p.text_muted };
-
-    ui.scope(|ui| {
-        let w = &mut ui.style_mut().visuals.widgets;
-        w.inactive.weak_bg_fill = fill;
-        w.inactive.bg_fill = fill;
-        w.inactive.bg_stroke = stroke;
-        w.inactive.fg_stroke = Stroke::new(1.0, text);
-        w.hovered.weak_bg_fill = if selected { fill } else { p.bg_hover };
-        w.hovered.bg_fill = if selected { fill } else { p.bg_hover };
-        w.hovered.bg_stroke = stroke;
-        w.hovered.fg_stroke = Stroke::new(1.0, p.text_secondary);
-        w.active.weak_bg_fill = p.accent_soft;
-        w.active.bg_fill = p.accent_soft;
-        w.active.bg_stroke = Stroke::new(1.0, p.accent);
-        w.active.fg_stroke = Stroke::new(1.5, p.accent);
-
-        ui.add(
-            egui::Button::new(RichText::new(label).size(10.5).monospace().color(text))
-                .frame(true)
-                .min_size(egui::vec2(38.0, 20.0)),
-        )
-    })
-    .inner
-}
-
-fn mode_chip(ui: &mut Ui, p: &Palette, selected: bool, label: &str) -> egui::Response {
-    let fill = if selected {
-        p.accent_soft
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if selected {
-        Stroke::new(1.0, p.accent)
-    } else {
-        Stroke::new(1.0, p.border)
-    };
-    let text = if selected { p.accent } else { p.text_secondary };
-
-    ui.scope(|ui| {
-        let w = &mut ui.style_mut().visuals.widgets;
-        w.inactive.weak_bg_fill = fill;
-        w.inactive.bg_fill = fill;
-        w.inactive.bg_stroke = stroke;
-        w.inactive.fg_stroke = Stroke::new(1.0, text);
-        w.hovered.weak_bg_fill = if selected { fill } else { p.bg_hover };
-        w.hovered.bg_fill = if selected { fill } else { p.bg_hover };
-        w.hovered.bg_stroke = stroke;
-        w.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
-        w.active.weak_bg_fill = p.accent_soft;
-        w.active.bg_fill = p.accent_soft;
-        w.active.bg_stroke = Stroke::new(1.0, p.accent);
-        w.active.fg_stroke = Stroke::new(1.5, p.accent);
-
-        ui.add(
-            egui::Button::new(RichText::new(label).size(12.0))
-                .frame(true)
-                .min_size(egui::vec2(0.0, 30.0)),
-        )
-    })
-    .inner
-}
-
-fn precise_body(ui: &mut Ui, p: &Palette, plan: &PrecisePlan, action: &mut ExportAction) {
-    ui.label(
-        RichText::new(tr("export.precise_summary"))
-            .size(11.0)
-            .strong()
-            .color(p.text_muted),
-    );
-    ui.add_space(4.0);
-
-    kv(
+fn precise_body(ui: &mut Ui, p: &Palette, plan: &PrecisePlan) {
+    summary(
         ui,
         p,
-        &tr("export.real_duration"),
-        &plan.duration.to_string(),
-    );
-    kv(
-        ui,
-        p,
-        &tr("media.resolution"),
-        &format!("{}×{}", plan.width, plan.height),
-    );
-    kv(
-        ui,
-        p,
-        &tr("media.frame_rate"),
-        &format!("{} fps", trim_fps(plan.frame_rate.fps())),
-    );
-    kv(
-        ui,
-        p,
-        &tr("export.segments"),
-        &plan.pieces.len().to_string(),
+        &tr("export.precise_summary"),
+        &[
+            ("export.real_duration", plan.duration.to_string()),
+            (
+                "media.resolution",
+                format!("{} × {}", plan.width, plan.height),
+            ),
+            (
+                "media.frame_rate",
+                format!("{} fps", trim_fps(plan.frame_rate.fps())),
+            ),
+            ("export.segments", plan.pieces.len().to_string()),
+        ],
     );
 
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(tr("export.speed_label"))
-                .size(10.5)
-                .color(p.text_muted),
-        );
-        for speed in EncoderSpeed::ALL {
-            let selected = plan.settings.speed == speed;
-            if container_chip(ui, p, selected, &tr(speed.i18n_key())).clicked() && !selected {
-                *action = ExportAction::SetSpeed(speed);
-            }
-        }
-    });
-    ui.add_space(2.0);
-    ui.label(
-        RichText::new(tr(plan.settings.speed.hint_key()))
-            .size(10.0)
-            .color(p.text_muted),
-    );
-
-    let gaps = plan.pieces.iter().filter(|piece| piece.is_gap()).count();
-    if gaps > 0 {
+    if plan.pieces.iter().any(|piece| piece.is_gap()) {
         ui.add_space(6.0);
         Frame::new()
             .fill(p.bg_sunken)
             .stroke(Stroke::new(1.0, p.warning.gamma_multiply(0.7)))
-            .corner_radius(Metrics::RADIUS_SM_C)
-            .inner_margin(Margin::symmetric(10, 8))
+            .corner_radius(Metrics::RADIUS_MD_C)
+            .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(tr("export.gaps_filled"))
-                        .size(10.5)
+                        .size(11.5)
                         .color(p.warning),
                 );
             });
@@ -649,14 +443,14 @@ fn trim_fps(fps: f64) -> String {
     }
 }
 
-fn running_body(ui: &mut Ui, p: &Palette, running: &RunningState, action: &mut ExportAction) {
+fn running_body(ui: &mut Ui, p: &Palette, running: &RunningState) {
     crate::widgets::progress::striped_progress(ui, p, running.percent / 100.0, 14.0);
 
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!("{} / {}", running.done, running.total))
-                .size(11.0)
+                .size(12.0)
                 .monospace()
                 .color(p.text_secondary),
         );
@@ -665,7 +459,7 @@ fn running_body(ui: &mut Ui, p: &Palette, running: &RunningState, action: &mut E
             if let Some(speed) = running.speed {
                 ui.label(
                     RichText::new(format!("{speed}x"))
-                        .size(11.0)
+                        .size(12.0)
                         .monospace()
                         .color(p.text_muted),
                 );
@@ -673,23 +467,12 @@ fn running_body(ui: &mut Ui, p: &Palette, running: &RunningState, action: &mut E
             }
             ui.label(
                 RichText::new(format!("{:.0}%", running.percent))
-                    .size(11.0)
+                    .size(12.0)
                     .monospace()
                     .color(p.accent),
             );
         });
     });
-
-    if !running.cancelling {
-        ui.add_space(12.0);
-        // Cancel sits on the same row as Hide: two stacked buttons would add
-        // a band of empty space to an otherwise single-purpose dialog.
-        ui.horizontal(|ui| {
-            if subtle_button(ui, p, tr("export.cancel")).clicked() {
-                *action = ExportAction::Cancel;
-            }
-        });
-    }
 }
 
 fn footer(ui: &mut Ui, p: &Palette, state: &ExportDialogState<'_>, action: &mut ExportAction) {
@@ -716,35 +499,15 @@ fn footer(ui: &mut Ui, p: &Palette, state: &ExportDialogState<'_>, action: &mut 
             });
         }
 
-        let close_label = if running {
-            tr("export.hide")
-        } else {
-            tr("export.close")
-        };
-        if subtle_button(ui, p, close_label).clicked() {
+        if let Some(progress) = &state.running {
+            if primary_button(ui, p, tr("export.hide")).clicked() {
+                *action = ExportAction::Close;
+            }
+            if !progress.cancelling && subtle_button(ui, p, tr("export.cancel")).clicked() {
+                *action = ExportAction::Cancel;
+            }
+        } else if subtle_button(ui, p, tr("export.close")).clicked() {
             *action = ExportAction::Close;
         }
     });
-}
-
-fn kv(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            [118.0, 18.0],
-            egui::Label::new(RichText::new(label).size(11.0).color(p.text_muted)),
-        );
-        ui.label(
-            RichText::new(value)
-                .size(11.0)
-                .monospace()
-                .color(p.text_secondary),
-        );
-    });
-    ui.add_space(1.0);
-}
-
-fn divider(ui: &mut Ui, p: &Palette) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, p.divider);
 }

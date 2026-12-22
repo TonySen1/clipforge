@@ -113,6 +113,7 @@ pub struct ClipForgeApp {
     status_until: Option<Instant>,
 
     system_dark: bool,
+    sync_native_theme: bool,
     last_theme_check: Instant,
     /// Last observed `pixels_per_point`, used to resync `MinInnerSize` after
     /// monitor DPI or zoom changes.
@@ -263,6 +264,7 @@ impl ClipForgeApp {
             status: StatusMessage::Ready,
             status_until: None,
             system_dark: theme::resolve_dark(ThemeMode::System),
+            sync_native_theme: false,
             last_theme_check: Instant::now(),
             last_pixels_per_point: None,
             last_client_size: None,
@@ -326,17 +328,15 @@ impl ClipForgeApp {
         let p = self.palette;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            widgets::brand::brand(
-                ui,
-                &p,
-                self.mark.as_ref(),
-                &tr("app.name"),
-                &tr("app.tagline"),
-            );
+            #[cfg(windows)]
+            let brand_start = ui.available_rect_before_wrap();
+            widgets::brand::brand(ui, &p, self.mark.as_ref(), &tr("app.name"), "");
 
-            ui.add_space(6.0);
-            widgets::controls::toolbar_divider(ui, &p, 26.0);
+            #[cfg(windows)]
+            let brand_end = ui.cursor().left();
             ui.add_space(4.0);
+            widgets::controls::toolbar_divider(ui, &p, 22.0);
+            ui.add_space(2.0);
 
             let can_export = self.duration() > cf_core::Time::ZERO && self.export_running.is_none();
             let import_is_primary = !can_export;
@@ -372,6 +372,8 @@ impl ClipForgeApp {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                #[cfg(windows)]
+                crate::title_bar::buttons(ui, &p);
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if widgets::controls::icon_button(
                     ui,
@@ -419,36 +421,11 @@ impl ClipForgeApp {
                     self.apply_preferences(ctx, None);
                 }
 
-                widgets::controls::toolbar_divider(ui, &p, 24.0);
-
-                // Unified segmented control for preview resolution scaling.
-                Frame::new()
-                    .fill(p.bg_sunken)
-                    .stroke(Stroke::new(1.0, p.divider))
-                    .corner_radius(Metrics::RADIUS_SM_C)
-                    .inner_margin(Margin::symmetric(3, 2))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for quality in cf_core::PreviewQuality::ALL.into_iter().rev() {
-                                let selected = self.prefs.preview_quality == quality;
-                                if quality_chip(ui, &p, selected, quality.label()).clicked()
-                                    && !selected
-                                {
-                                    self.prefs.preview_quality = quality;
-                                    self.persist_prefs();
-                                    self.change_preview_quality();
-                                }
-                            }
-                        });
-                    });
-
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(tr("quality.label"))
-                        .size(11.5)
-                        .color(p.text_muted),
-                );
+                #[cfg(windows)]
+                {
+                    let gap = ui.available_rect_before_wrap();
+                    crate::title_bar::set_drag_regions(ui, brand_start, brand_end, gap);
+                }
             });
         });
     }
@@ -462,7 +439,7 @@ impl ClipForgeApp {
             }
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
             let dot = if self.status.is_error() {
                 p.error
             } else if self.status_until.is_some() {
@@ -483,16 +460,24 @@ impl ClipForgeApp {
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new(text).size(11.0).color(p.warning));
                 }
-                ui.add_space(10.0);
-                let engine_color = match &self.engine {
-                    Some(_) => p.text_muted,
-                    None => p.warning,
-                };
-                ui.label(
-                    egui::RichText::new(self.engine_status_text())
-                        .size(11.0)
-                        .color(engine_color),
-                );
+                ui.add_space(4.0);
+                match &self.engine {
+                    Some(info) => {
+                        ui.label(
+                            egui::RichText::new(format!("FFmpeg {}", info.version_label()))
+                                .size(11.0)
+                                .color(p.text_muted),
+                        )
+                        .on_hover_text(self.engine_status_text());
+                    }
+                    None => {
+                        ui.label(
+                            egui::RichText::new(self.engine_status_text())
+                                .size(11.0)
+                                .color(p.warning),
+                        );
+                    }
+                }
 
                 if let Some(text) = self.update_status.message() {
                     use about::UpdateStatus;
@@ -519,13 +504,19 @@ impl ClipForgeApp {
 
     fn preview_panel(&mut self, ui: &mut Ui) {
         let p = self.palette;
+        ui.spacing_mut().item_spacing.y = 0.0;
         let transport_h = Metrics::TRANSPORT_HEIGHT;
-        let preview_h = (ui.available_height() - transport_h - 2.0).max(120.0);
+        let preview_h = (ui.available_height() - transport_h).max(120.0);
 
         if let Some(error) = &self.engine_error {
             let detail = error.detail();
             ui.allocate_ui(egui::vec2(ui.available_width(), preview_h), |ui| {
-                widgets::media_panel::engine_missing_card(ui, &p, Some(&detail));
+                Frame::new()
+                    .fill(p.bg_stage)
+                    .inner_margin(Margin::same(24))
+                    .show(ui, |ui| {
+                        widgets::media_panel::engine_missing_card(ui, &p, Some(&detail));
+                    });
             });
             return;
         }
@@ -576,7 +567,6 @@ impl ClipForgeApp {
             self.pick_file();
         }
 
-        ui.add_space(4.0);
         let enabled = has_clips;
         let action = widgets::transport::transport(
             ui,
@@ -1524,12 +1514,6 @@ impl ClipForgeApp {
             return;
         }
 
-        let logo = if self.palette.dark {
-            self.logo_dark.as_ref()
-        } else {
-            self.logo_light.as_ref()
-        };
-
         let running = self
             .export_running
             .as_ref()
@@ -1548,13 +1532,7 @@ impl ClipForgeApp {
             log_tail: self.export_log.as_deref(),
         };
 
-        let action = export::show(
-            ctx,
-            &self.palette,
-            logo,
-            &mut state,
-            env!("CARGO_PKG_VERSION"),
-        );
+        let action = export::show(ctx, &self.palette, &mut state);
 
         match action {
             ExportAction::Close => {
@@ -1607,7 +1585,8 @@ impl ClipForgeApp {
         let content_end = self.duration().max(cf_core::Time::from_secs(1.0));
 
         let mut view = self.timeline_view;
-        let width = ui.available_width() - cf_ui::widgets::timeline_view::TRACK_HEAD_WIDTH;
+        let width = (ui.available_width() - 24.0 - cf_ui::widgets::timeline_view::TRACK_HEAD_WIDTH)
+            .max(1.0);
         // Keep pointer-to-time mapping stable throughout a trim.
         if self.drag.is_none() {
             view.layout(width, content_end, self.fit_timeline);
@@ -1630,6 +1609,7 @@ impl ClipForgeApp {
             playhead: self.project.playhead,
             selected: self.selected_clip,
             content_end,
+            preview_quality: self.prefs.preview_quality,
             title: &tr("timeline.title"),
             empty_hint: &tr("timeline.empty"),
             drag: self.drag.as_ref(),
@@ -1687,6 +1667,11 @@ impl ClipForgeApp {
                     self.follow_playhead = false;
                     ui.ctx().request_repaint();
                     self.timeline_view = view;
+                }
+                TimelineAction::SetPreviewQuality(quality) => {
+                    self.prefs.preview_quality = quality;
+                    self.persist_prefs();
+                    self.change_preview_quality();
                 }
                 TimelineAction::Fit => {
                     let mut view = self.timeline_view;
@@ -2124,13 +2109,19 @@ impl ClipForgeApp {
     fn media_sidebar(&mut self, ui: &mut Ui) {
         let p = self.palette;
 
-        ui.label(
-            egui::RichText::new(tr("media.sources"))
-                .size(12.0)
-                .strong()
-                .color(p.text_muted),
-        );
-        ui.add_space(4.0);
+        widgets::controls::section_label(ui, &p, &tr("media.sources"));
+        ui.add_space(6.0);
+
+        // Highlight the source belonging to the currently selected clip.
+        let selected_source_index = self
+            .selected_clip
+            .and_then(|id| self.project.clip(id))
+            .and_then(|entry| {
+                self.project
+                    .sources
+                    .iter()
+                    .position(|s| s.id == entry.clip.source_id)
+            });
 
         let mut reveal = None;
         let mut remove = None;
@@ -2138,7 +2129,7 @@ impl ClipForgeApp {
             ui,
             &p,
             &self.project.sources,
-            None,
+            selected_source_index,
             &self.pending_imports,
             Some(&self.icons),
         ) {
@@ -2170,17 +2161,9 @@ impl ClipForgeApp {
             }
         }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        ui.label(
-            egui::RichText::new(tr("media.metadata"))
-                .size(12.0)
-                .strong()
-                .color(p.text_muted),
-        );
-        ui.add_space(4.0);
+        ui.add_space(14.0);
+        widgets::controls::section_label(ui, &p, &tr("media.metadata"));
+        ui.add_space(6.0);
 
         // Detail panel follows the selected clip's source.
         let selected = self
@@ -2554,13 +2537,24 @@ impl ClipForgeApp {
     /// Applies theme and locale. The status text is stored as a key so it is
     /// re-translated after the locale switch rather than frozen in the old one.
     fn apply_preferences(&mut self, ctx: &Context, message: Option<StatusMessage>) {
+        let prev_dark = self.palette.dark;
         i18n::set_locale(self.prefs.locale);
         self.palette = theme::apply(ctx, self.prefs.theme);
-        self.system_dark = theme::resolve_dark(ThemeMode::System);
+        if self.prefs.theme == ThemeMode::System {
+            self.system_dark = self.palette.dark;
+        }
         self.persist_prefs();
         if let Some(message) = message {
             self.notify(message);
         }
+        // Discard the current mid-frame pass immediately so the window never
+        // presents a half-old / half-new theme frame or waits for the next event.
+        // Re-emit `SetTheme` on the replacement pass because pass 1's viewport
+        // commands are discarded along with pass 1.
+        if self.palette.dark != prev_dark {
+            self.sync_native_theme = true;
+        }
+        ctx.request_discard("preferences changed");
         ctx.request_repaint();
     }
 
@@ -2700,66 +2694,96 @@ impl eframe::App for ClipForgeApp {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
         self.maybe_follow_system_theme(&ctx);
+        if self.sync_native_theme {
+            self.sync_native_theme = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if self.palette.dark {
+                egui::SystemTheme::Dark
+            } else {
+                egui::SystemTheme::Light
+            }));
+        }
         self.handle_dropped_files(&ctx);
 
         let p = self.palette;
 
-        Panel::top("clipforge_toolbar")
+        // Single-edge hairlines instead of 4-sided panel strokes prevent double
+        // seams between adjacent panels and harsh lines along window edges.
+        let toolbar_resp = Panel::top("clipforge_toolbar")
             .exact_size(Metrics::TOOLBAR_HEIGHT)
-            .frame(
-                Frame::new()
-                    .fill(p.bg_panel)
-                    .stroke(Stroke::new(1.0, p.divider))
-                    .inner_margin(Margin::symmetric(14, 8)),
-            )
+            .frame(Frame::new().fill(p.bg_panel).inner_margin(Margin {
+                left: 14,
+                right: if cfg!(windows) { 0 } else { 14 },
+                ..Default::default()
+            }))
             .show(ui, |ui| self.toolbar(&ctx, ui));
+        ui.painter().line_segment(
+            [
+                toolbar_resp.response.rect.left_bottom(),
+                toolbar_resp.response.rect.right_bottom(),
+            ],
+            Stroke::new(1.0, p.divider),
+        );
 
-        Panel::bottom("clipforge_status")
+        let status_resp = Panel::bottom("clipforge_status")
             .exact_size(Metrics::STATUS_HEIGHT)
             .frame(
                 Frame::new()
                     .fill(p.bg_panel)
-                    .stroke(Stroke::new(1.0, p.divider))
-                    .inner_margin(Margin::symmetric(14, 4)),
+                    .inner_margin(Margin::symmetric(14, 0)),
             )
             .show(ui, |ui| self.status_bar(ui));
+        ui.painter().line_segment(
+            [
+                status_resp.response.rect.left_top(),
+                status_resp.response.rect.right_top(),
+            ],
+            Stroke::new(1.0, p.divider),
+        );
 
         // Leave room for the preview and transport when shrinking a window
         // that previously had a tall timeline panel.
         let timeline_max = (ui.available_height() - 210.).clamp(160., 440.);
-        Panel::bottom("clipforge_timeline")
+        let timeline_resp = Panel::bottom("clipforge_timeline")
             .resizable(true)
             .default_size(Metrics::TIMELINE_DEFAULT_HEIGHT)
             .min_size(160.0)
             .max_size(timeline_max)
-            .frame(
-                Frame::new()
-                    .fill(p.bg_panel)
-                    .stroke(Stroke::new(1.0, p.divider))
-                    .inner_margin(Margin::same(10)),
-            )
+            .frame(Frame::new().fill(p.bg_panel).inner_margin(Margin::ZERO))
             .show(ui, |ui| self.timeline_panel(ui));
+        ui.painter().line_segment(
+            [
+                timeline_resp.response.rect.left_top(),
+                timeline_resp.response.rect.right_top(),
+            ],
+            Stroke::new(1.0, p.divider),
+        );
 
         if self.project.is_empty() && self.pending_imports.is_empty() {
             CentralPanel::default()
-                .frame(Frame::new().fill(p.bg_base).inner_margin(Margin::same(10)))
+                .frame(Frame::new().fill(p.bg_stage).inner_margin(Margin::ZERO))
                 .show(ui, |ui| self.preview_panel(ui));
         } else {
-            Panel::right("clipforge_media")
+            let media_resp = Panel::right("clipforge_media")
                 .resizable(true)
-                .default_size(272.0)
-                .min_size(220.0)
+                .default_size(284.0)
+                .min_size(230.0)
                 .max_size(420.0)
                 .frame(
                     Frame::new()
                         .fill(p.bg_panel)
-                        .stroke(Stroke::new(1.0, p.divider))
-                        .inner_margin(Margin::same(12)),
+                        .inner_margin(Margin::symmetric(14, 12)),
                 )
                 .show(ui, |ui| self.media_sidebar(ui));
+            ui.painter().line_segment(
+                [
+                    media_resp.response.rect.left_top(),
+                    media_resp.response.rect.left_bottom(),
+                ],
+                Stroke::new(1.0, p.divider),
+            );
 
             CentralPanel::default()
-                .frame(Frame::new().fill(p.bg_base).inner_margin(Margin::same(10)))
+                .frame(Frame::new().fill(p.bg_stage).inner_margin(Margin::ZERO))
                 .show(ui, |ui| self.preview_panel(ui));
         }
 
@@ -2783,49 +2807,6 @@ impl EditOutcome {
             Self::Trimmed => "edit.trim",
         }
     }
-}
-
-/// Compact segmented-control item inside the preview quality track.
-fn quality_chip(
-    ui: &mut egui::Ui,
-    p: &cf_ui::theme::Palette,
-    selected: bool,
-    label: &str,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(34.0, 22.0), egui::Sense::click());
-    let hovered = response.hovered();
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-
-    if selected {
-        ui.painter().rect(
-            rect,
-            Metrics::RADIUS_XS_C,
-            p.accent_soft,
-            Stroke::new(1.0, p.accent.gamma_multiply(0.7)),
-            egui::StrokeKind::Inside,
-        );
-    } else if hovered {
-        ui.painter()
-            .rect_filled(rect, Metrics::RADIUS_XS_C, p.bg_hover);
-    }
-
-    let color = if selected {
-        p.accent
-    } else if hovered {
-        p.text_primary
-    } else {
-        p.text_secondary
-    };
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::monospace(11.5),
-        color,
-    );
-    response
 }
 
 /// Source path used to derive a default output name for a segment list.

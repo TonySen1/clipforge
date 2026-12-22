@@ -78,52 +78,56 @@ fn source_row(
     selected: bool,
 ) -> Option<RowHit> {
     let width = ui.available_width();
-    let height = 46.0;
+    let height = 50.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
 
-    let bg = if selected {
-        p.accent_soft
-    } else if response.hovered() {
-        p.bg_hover
+    let bg = if response.hovered() {
+        p.bg_elevated
     } else {
-        p.bg_sunken
+        p.bg_base
     };
-    let border = if selected { p.accent } else { p.divider };
+    let border = if selected {
+        p.border
+    } else if response.hovered() {
+        p.border_strong
+    } else {
+        p.divider
+    };
 
     let painter = ui.painter();
     painter.rect(
         rect,
-        Metrics::RADIUS_SM_C,
+        Metrics::RADIUS_MD_C,
         bg,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
 
-    // Accent rail marks the selected row.
+    // Inset accent pill marks the active source cleanly inside the card radius.
     if selected {
-        painter.rect_filled(
-            egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
-            Metrics::RADIUS_XS_C,
-            p.accent,
+        let rail = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 4.0, rect.top() + 9.0),
+            egui::pos2(rect.left() + 7.0, rect.bottom() - 9.0),
         );
+        painter.rect_filled(rail, egui::CornerRadius::same(2), p.accent);
     }
 
-    let text_left = rect.left() + 12.0;
+    let text_left = rect.left() + if selected { 14.0 } else { 12.0 };
     // Leave room for the delete button, and truncate by measured width rather
     // than by character count: a CJK glyph is roughly twice as wide as a Latin
     // one, so a fixed character budget let Chinese names run under the button.
-    let name_width = (rect.width() - 52.0).max(24.0);
+    let name_width = (rect.right() - text_left - 34.0).max(24.0);
     let mut job = egui::text::LayoutJob::single_section(
         source.display_name(),
         egui::TextFormat {
             font_id: egui::FontId::proportional(12.5),
-            color: if selected { p.accent } else { p.text_primary },
+            color: p.text_primary,
             ..Default::default()
         },
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width(name_width);
     painter.galley(
-        egui::pos2(text_left, rect.top() + 11.0),
+        egui::pos2(text_left, rect.top() + 9.0),
         painter.layout_job(job),
         egui::Color32::WHITE,
     );
@@ -137,19 +141,19 @@ fn source_row(
         trim_fps(source.info.video.frame_rate.fps())
     );
     painter.text(
-        egui::pos2(text_left, rect.top() + 27.0),
+        egui::pos2(text_left, rect.top() + 29.0),
         egui::Align2::LEFT_TOP,
         subtitle,
-        egui::FontId::proportional(11.0),
+        egui::FontId::monospace(10.5),
         p.text_muted,
     );
 
     // Delete button, right-aligned. It sits on top of the row rect, so its own
     // interact() call has to come first in pointer priority — egui gives the
     // topmost widget the click, and this is registered after the row.
-    let button_size = 22.0;
+    let button_size = 24.0;
     let button_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.right() - 6.0 - button_size * 0.5, rect.center().y),
+        egui::pos2(rect.right() - 7.0 - button_size * 0.5, rect.center().y),
         egui::vec2(button_size, button_size),
     );
     let delete = ui.interact(
@@ -159,21 +163,19 @@ fn source_row(
     );
     if delete.hovered() {
         ui.painter()
-            .rect_filled(button_rect, Metrics::RADIUS_XS_C, p.bg_hover);
+            .rect_filled(button_rect, Metrics::RADIUS_XS_C, p.bg_sunken);
     }
     if let Some(texture) = icons.and_then(|set| set.get(crate::icons::Icon::Trash)) {
-        let side = 15.0;
+        let side = 14.5;
         let image_rect = egui::Rect::from_center_size(button_rect.center(), egui::vec2(side, side));
         let mut mesh = egui::Mesh::with_texture(texture.id());
         mesh.add_rect_with_uv(
             image_rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            // Secondary rather than muted: the button has to be findable on
-            // a dark row without hovering first.
             if delete.hovered() {
                 p.error
             } else {
-                p.text_secondary
+                p.text_muted
             },
         );
         ui.painter().add(egui::Shape::mesh(mesh));
@@ -238,33 +240,21 @@ pub fn metadata(ui: &mut Ui, p: &Palette, source: Option<&MediaSource>) {
 
     let info = &source.info;
 
-    row(ui, p, &tr("media.duration"), &source.duration.to_string());
-
     let (w, h) = info.display_size();
     let resolution = if info.video.rotation != 0 {
-        format!("{w}×{h}  ({}°)", info.video.rotation)
+        format!("{w}×{h} ({}°)", info.video.rotation)
     } else {
         format!("{w}×{h}")
     };
-    row(ui, p, &tr("media.resolution"), &resolution);
-
-    row(
-        ui,
-        p,
-        &tr("media.frame_rate"),
-        &format!(
-            "{} {}",
-            trim_fps(info.video.frame_rate.fps()),
-            tr("media.fps")
-        ),
+    let fps = format!(
+        "{} {}",
+        trim_fps(info.video.frame_rate.fps()),
+        tr("media.fps")
     );
-
-    row(ui, p, &tr("media.video_codec"), &video_codec(info));
-
+    let v_codec = video_codec(info);
     let audio = match &info.audio {
         Some(audio) => {
             let channels = channel_label(audio.channels, audio.channel_layout.as_deref());
-            // `bit_rate` is per stream; the container figure below covers total.
             let bitrate = audio
                 .bit_rate
                 .map(|rate| format!(" · {}", fmt_rate(rate)))
@@ -279,23 +269,6 @@ pub fn metadata(ui: &mut Ui, p: &Palette, source: Option<&MediaSource>) {
         }
         None => tr("media.no_audio").to_string(),
     };
-    row(ui, p, &tr("media.audio_codec"), &audio);
-
-    row(ui, p, &tr("media.container"), &info.container.format_name);
-
-    if let Some(bit_rate) = info.container.bit_rate {
-        row(
-            ui,
-            p,
-            &tr("media.bit_rate"),
-            &format!("{}/s", fmt_rate(bit_rate)),
-        );
-    }
-
-    if let Some(size) = info.container.size {
-        row(ui, p, &tr("media.size"), &fmt_bytes(size));
-    }
-
     let keyframes = if source.keyframes.is_pending() {
         tr("media.loading").to_string()
     } else if source.keyframes.is_degraded() {
@@ -303,15 +276,55 @@ pub fn metadata(ui: &mut Ui, p: &Palette, source: Option<&MediaSource>) {
     } else {
         source.keyframes.len().to_string()
     };
-    row(ui, p, &tr("media.keyframes"), &keyframes);
+
+    // Inset metadata card matching the grouped-card language of the settings dialog.
+    let mut rows: Vec<(String, String, bool)> = vec![
+        (
+            tr("media.duration").to_string(),
+            source.duration.to_string(),
+            true,
+        ),
+        (tr("media.resolution").to_string(), resolution, true),
+        (tr("media.frame_rate").to_string(), fps, true),
+        (tr("media.video_codec").to_string(), v_codec, false),
+        (tr("media.audio_codec").to_string(), audio, false),
+        (
+            tr("media.container").to_string(),
+            info.container.format_name.clone(),
+            true,
+        ),
+    ];
+    if let Some(bit_rate) = info.container.bit_rate {
+        rows.push((tr("media.bit_rate").to_string(), fmt_rate(bit_rate), true));
+    }
+    if let Some(size) = info.container.size {
+        rows.push((tr("media.size").to_string(), fmt_bytes(size), true));
+    }
+    rows.push((tr("media.keyframes").to_string(), keyframes, true));
+
+    egui::Frame::new()
+        .fill(p.bg_base)
+        .stroke(Stroke::new(1.0, p.divider))
+        .corner_radius(Metrics::RADIUS_MD_C)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (idx, (label, value, mono)) in rows.iter().enumerate() {
+                if idx > 0 {
+                    meta_divider(ui, p);
+                }
+                row(ui, p, label, value, *mono);
+            }
+        });
 
     if source.keyframes.is_degraded() && !source.keyframes.is_pending() {
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         egui::Frame::new()
-            .fill(p.accent_soft)
-            .stroke(Stroke::new(1.0, p.warning))
-            .corner_radius(Metrics::RADIUS_XS_C)
-            .inner_margin(egui::Margin::symmetric(8, 6))
+            .fill(p.bg_base)
+            .stroke(Stroke::new(1.0, p.warning.gamma_multiply(0.65)))
+            .corner_radius(Metrics::RADIUS_SM_C)
+            .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.label(
                     RichText::new(tr("media.degraded_keyframes"))
@@ -322,15 +335,32 @@ pub fn metadata(ui: &mut Ui, p: &Palette, source: Option<&MediaSource>) {
     }
 }
 
-fn row(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            [92.0, 18.0],
-            egui::Label::new(RichText::new(label).size(11.5).color(p.text_muted)),
+fn meta_divider(ui: &mut Ui, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 0.0, p.divider.gamma_multiply(0.75));
+}
+
+fn row(ui: &mut Ui, p: &Palette, label: &str, value: &str, mono: bool) {
+    const LABEL_W: f32 = 66.0;
+    ui.add_space(6.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(LABEL_W, 16.0),
+            egui::Layout::left_to_right(egui::Align::Min),
+            |ui| {
+                ui.set_width(LABEL_W);
+                ui.label(RichText::new(label).size(11.5).color(p.text_muted));
+            },
         );
-        ui.label(RichText::new(value).size(11.5).color(p.text_secondary));
+        let mut text = RichText::new(value).size(11.5).color(p.text_primary);
+        if mono {
+            text = text.monospace();
+        }
+        ui.add(egui::Label::new(text).wrap());
     });
-    ui.add_space(1.0);
+    ui.add_space(6.0);
 }
 
 fn video_codec(info: &cf_core::media::MediaInfo) -> String {

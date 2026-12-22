@@ -45,6 +45,7 @@ pub enum TimelineAction {
         anchor_x: f32,
         factor: f32,
     },
+    SetPreviewQuality(cf_core::PreviewQuality),
     /// Zoom to fit the whole project.
     Fit,
     /// A drag gesture started on a clip. `edge` distinguishes trimming from
@@ -82,6 +83,7 @@ pub struct TimelineInput<'a> {
     pub playhead: Time,
     pub selected: Option<cf_core::ClipId>,
     pub content_end: Time,
+    pub preview_quality: cf_core::PreviewQuality,
     pub title: &'a str,
     pub empty_hint: &'a str,
     /// In-flight drag, owned by the app so a drag survives frames.
@@ -114,11 +116,28 @@ pub struct DragState {
 /// layer needs that number for zoom anchoring and scrolling.
 pub fn timeline(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>) -> (Vec<TimelineAction>, f32) {
     let mut actions = Vec::new();
+    ui.spacing_mut().item_spacing.y = 0.0;
 
     header(ui, p, input, &mut actions);
 
-    let rect = ui.available_rect_before_wrap();
-    let response = ui.allocate_rect(rect, Sense::click_and_drag());
+    let avail = ui.available_rect_before_wrap();
+    // Claim the full remaining height so `Panel::bottom` paints `bg_panel`
+    // seamlessly down to the status bar (no bottom black gap while dragging)
+    // and keeps the user's resized height instead of shrinking back to `min_size`.
+    ui.allocate_rect(avail, Sense::hover());
+
+    let rect = Rect::from_min_max(
+        pos2(avail.left() + 12.0, avail.top()),
+        pos2(
+            (avail.right() - 12.0).max(avail.left() + 13.0),
+            (avail.bottom() - 10.0).max(avail.top() + 40.0),
+        ),
+    );
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with("timeline_body"),
+        Sense::click_and_drag(),
+    );
 
     let painter = ui.painter();
     let body_left = rect.left() + TRACK_HEAD_WIDTH;
@@ -133,7 +152,7 @@ pub fn timeline(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>) -> (Vec<Tim
         rect,
         Metrics::RADIUS_MD_C,
         p.bg_sunken,
-        Stroke::new(1.0, p.border),
+        Stroke::new(1.0, p.divider),
         StrokeKind::Inside,
     );
 
@@ -157,92 +176,112 @@ pub fn timeline(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>) -> (Vec<Tim
 }
 
 fn header(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>, actions: &mut Vec<TimelineAction>) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            egui::RichText::new(input.title)
-                .size(13.0)
-                .strong()
-                .color(p.text_primary),
-        );
+    // Exact same height as the transport bar above it, with left and right
+    // clusters both locked to `bar_rect.center().y` so every label and icon
+    // shares one horizontal centerline.
+    let (bar_rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), Metrics::TRANSPORT_HEIGHT),
+        Sense::hover(),
+    );
+    let inner = Rect::from_min_max(
+        pos2(bar_rect.left() + 16.0, bar_rect.top()),
+        pos2(bar_rect.right() - 16.0, bar_rect.bottom()),
+    );
 
-        crate::widgets::controls::toolbar_divider(ui, p, 22.0);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                egui::RichText::new(input.title)
+                    .size(12.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
 
-        // History tool group (Undo / Redo)
-        tool_group_frame(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if edit_button(
-                    ui,
-                    p,
-                    input.icons,
-                    crate::icons::Icon::Undo,
-                    &crate::i18n::tr("toolbar.undo"),
-                    input.edit.can_undo,
-                )
-                .clicked()
-                {
-                    actions.push(TimelineAction::Undo);
-                }
-                if edit_button(
-                    ui,
-                    p,
-                    input.icons,
-                    crate::icons::Icon::Redo,
-                    &crate::i18n::tr("toolbar.redo"),
-                    input.edit.can_redo,
-                )
-                .clicked()
-                {
-                    actions.push(TimelineAction::Redo);
-                }
-            });
-        });
+            crate::widgets::controls::toolbar_divider(ui, p, 20.0);
 
-        // Clip edit tool group (Split / Merge / Delete)
-        tool_group_frame(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if edit_button(
-                    ui,
-                    p,
-                    input.icons,
-                    crate::icons::Icon::Split,
-                    &crate::i18n::tr("edit.split_hint"),
-                    input.edit.has_selection,
-                )
-                .clicked()
-                {
-                    actions.push(TimelineAction::Split);
-                }
-                if edit_button(
-                    ui,
-                    p,
-                    input.icons,
-                    crate::icons::Icon::Merge,
-                    &crate::i18n::tr("edit.merge_hint"),
-                    input.edit.has_selection,
-                )
-                .clicked()
-                {
-                    actions.push(TimelineAction::Merge);
-                }
-                if edit_button(
-                    ui,
-                    p,
-                    input.icons,
-                    crate::icons::Icon::Trash,
-                    &crate::i18n::tr("toolbar.delete"),
-                    input.edit.has_selection,
-                )
-                .clicked()
-                {
-                    actions.push(TimelineAction::Delete);
-                }
-            });
-        });
+            // History tools (Undo / Redo) — clean borderless cluster.
+            if edit_button(
+                ui,
+                p,
+                input.icons,
+                crate::icons::Icon::Undo,
+                &crate::i18n::tr("toolbar.undo"),
+                input.edit.can_undo,
+                false,
+            )
+            .clicked()
+            {
+                actions.push(TimelineAction::Undo);
+            }
+            if edit_button(
+                ui,
+                p,
+                input.icons,
+                crate::icons::Icon::Redo,
+                &crate::i18n::tr("toolbar.redo"),
+                input.edit.can_redo,
+                false,
+            )
+            .clicked()
+            {
+                actions.push(TimelineAction::Redo);
+            }
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            crate::widgets::controls::toolbar_divider(ui, p, 20.0);
+
+            // Clip edit tools (Split / Merge / Delete)
+            if edit_button(
+                ui,
+                p,
+                input.icons,
+                crate::icons::Icon::Split,
+                &crate::i18n::tr("edit.split_hint"),
+                input.edit.has_selection,
+                false,
+            )
+            .clicked()
+            {
+                actions.push(TimelineAction::Split);
+            }
+            if edit_button(
+                ui,
+                p,
+                input.icons,
+                crate::icons::Icon::Merge,
+                &crate::i18n::tr("edit.merge_hint"),
+                input.edit.has_selection,
+                false,
+            )
+            .clicked()
+            {
+                actions.push(TimelineAction::Merge);
+            }
+            if edit_button(
+                ui,
+                p,
+                input.icons,
+                crate::icons::Icon::Trash,
+                &crate::i18n::tr("toolbar.delete"),
+                input.edit.has_selection,
+                true,
+            )
+            .clicked()
+            {
+                actions.push(TimelineAction::Delete);
+            }
+        },
+    );
+
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        |ui| {
+            // Compact unified zoom pill matching the toolbar segmented track.
             tool_group_frame(p).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -282,9 +321,21 @@ fn header(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>, actions: &mut Vec
                     .size(11.5)
                     .color(p.text_muted),
             );
-        });
-    });
-    ui.add_space(4.0);
+
+            crate::widgets::controls::toolbar_divider(ui, p, 20.0);
+            let options = cf_core::PreviewQuality::ALL.map(|q| (q, q.label()));
+            let mut quality = input.preview_quality;
+            if crate::widgets::controls::segmented_compact(ui, p, &mut quality, &options) {
+                actions.push(TimelineAction::SetPreviewQuality(quality));
+            }
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(crate::i18n::tr("quality.label"))
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+        },
+    );
 }
 
 fn tool_group_frame(p: &Palette) -> egui::Frame {
@@ -302,7 +353,7 @@ fn header_text_button(
     tooltip: &str,
     square: bool,
 ) -> Response {
-    let font = FontId::proportional(if square { 14.0 } else { 11.5 });
+    let font = FontId::proportional(if square { 13.5 } else { 11.5 });
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), p.text_secondary);
@@ -345,8 +396,9 @@ fn edit_button(
     icon: crate::icons::Icon,
     label: &str,
     enabled: bool,
+    destructive: bool,
 ) -> Response {
-    let size = vec2(28.0, 22.0);
+    let size = vec2(28.0, 26.0);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -364,11 +416,13 @@ fn edit_button(
 
     if hovered || pressed {
         let fill = if pressed { p.accent_soft } else { p.bg_hover };
-        ui.painter().rect_filled(rect, Metrics::RADIUS_XS_C, fill);
+        ui.painter().rect_filled(rect, Metrics::RADIUS_SM_C, fill);
     }
 
     let color = if !enabled {
-        p.text_muted.gamma_multiply(0.7)
+        p.text_muted.gamma_multiply(0.6)
+    } else if destructive && (hovered || pressed) {
+        p.error
     } else if pressed {
         p.accent
     } else if hovered {
@@ -378,7 +432,7 @@ fn edit_button(
     };
 
     let painted = icons
-        .map(|set| crate::icons::paint_centered(ui.painter(), set, icon, rect, 16.0, color))
+        .map(|set| crate::icons::paint_centered(ui.painter(), set, icon, rect, 15.5, color))
         .unwrap_or(false);
 
     if !painted {
@@ -396,34 +450,80 @@ fn edit_button(
 }
 
 fn draw_track_heads(p: &Palette, painter: &egui::Painter, rect: Rect, body_left: f32) {
-    let head = Rect::from_min_max(rect.min, pos2(body_left, rect.bottom()));
-    painter.rect_filled(head, Metrics::RADIUS_MD_C, p.bg_panel);
+    let head = Rect::from_min_max(
+        pos2(rect.left() + 1.0, rect.top() + 1.0),
+        pos2(body_left, rect.bottom() - 1.0),
+    );
+    painter.rect_filled(
+        head,
+        egui::CornerRadius {
+            nw: Metrics::RADIUS_MD.saturating_sub(1),
+            sw: Metrics::RADIUS_MD.saturating_sub(1),
+            ne: 0,
+            se: 0,
+        },
+        p.bg_panel,
+    );
     painter.line_segment(
-        [head.right_top(), head.right_bottom()],
-        Stroke::new(1.0, p.border),
+        [
+            pos2(body_left, rect.top() + 1.0),
+            pos2(body_left, rect.bottom() - 1.0),
+        ],
+        Stroke::new(1.0, p.divider),
+    );
+    // Ruler bottom seam extends cleanly across the top-left corner cell.
+    painter.line_segment(
+        [
+            pos2(rect.left() + 1.0, rect.top() + RULER_HEIGHT),
+            pos2(body_left, rect.top() + RULER_HEIGHT),
+        ],
+        Stroke::new(1.0, p.divider),
     );
 }
 
 fn draw_ruler(p: &Palette, painter: &egui::Painter, ruler: Rect, view: &TimelineView) {
-    painter.rect_filled(ruler, 0.0, p.bg_panel);
+    let bg = Rect::from_min_max(
+        pos2(ruler.left(), ruler.top() + 1.0),
+        pos2(ruler.right() - 1.0, ruler.bottom()),
+    );
+    painter.rect_filled(
+        bg,
+        egui::CornerRadius {
+            nw: 0,
+            ne: Metrics::RADIUS_MD.saturating_sub(1),
+            sw: 0,
+            se: 0,
+        },
+        p.bg_panel,
+    );
     painter.line_segment(
-        [ruler.left_bottom(), ruler.right_bottom()],
-        Stroke::new(1.0, p.border),
+        [
+            ruler.left_bottom(),
+            pos2(ruler.right() - 1.0, ruler.bottom()),
+        ],
+        Stroke::new(1.0, p.divider),
     );
 
     let (major_step, _) = crate::widgets::timeline_view::tick_steps(view.px_per_sec);
     let clipped = painter.with_clip_rect(ruler);
     for tick in visible_ticks(view, 400) {
         let x = ruler.left() + tick.x;
-        let height = if tick.major { 9.0 } else { 5.0 };
+        let height = if tick.major { 7.0 } else { 3.5 };
         clipped.line_segment(
             [pos2(x, ruler.bottom() - height), pos2(x, ruler.bottom())],
-            Stroke::new(1.0, p.border_strong),
+            Stroke::new(
+                1.0,
+                if tick.major {
+                    p.border_strong
+                } else {
+                    p.border.gamma_multiply(0.8)
+                },
+            ),
         );
         if tick.major {
             let label_x = if tick.x < 2.0 { x + 8.0 } else { x + 4.0 };
             clipped.text(
-                pos2(label_x, ruler.center().y - 2.0),
+                pos2(label_x, ruler.top() + 9.0),
                 Align2::LEFT_CENTER,
                 format_tick(tick.time, major_step),
                 FontId::monospace(10.0),
@@ -435,8 +535,8 @@ fn draw_ruler(p: &Palette, painter: &egui::Painter, ruler: Rect, view: &Timeline
 
 /// Vertical layout of one track row.
 fn track_row(rect: Rect, ruler: Rect, index: usize, count: usize) -> (Rect, Rect) {
-    let top = ruler.bottom() + 2.0;
-    let available = (rect.bottom() - 6.0 - top).max(40.0);
+    let top = ruler.bottom() + 4.0;
+    let available = (rect.bottom() - 4.0 - top).max(40.0);
     let count = count.max(1) as f32;
     let track_height = ((available - TRACK_GAP * (count - 1.0)) / count).max(28.0);
 
@@ -467,34 +567,35 @@ fn draw_tracks(
         }
 
         let head = Rect::from_min_max(row.min, pos2(rect.left() + TRACK_HEAD_WIDTH, row.bottom()));
-        let rail_color = match track.kind {
+        let tint = match track.kind {
             TrackKind::Video => p.accent,
             TrackKind::Audio => p.cyan,
         };
-        painter.rect_filled(
-            Rect::from_min_max(
-                pos2(head.left() + 6.0, head.top() + 10.0),
-                pos2(head.left() + 9.0, head.bottom() - 10.0),
-            ),
-            egui::CornerRadius::same(2),
-            rail_color.gamma_multiply(0.85),
+        let badge = Rect::from_center_size(head.center(), vec2(32.0, 20.0));
+        painter.rect(
+            badge,
+            Metrics::RADIUS_XS_C,
+            tint.gamma_multiply(0.15),
+            Stroke::new(1.0, tint.gamma_multiply(0.32)),
+            StrokeKind::Inside,
         );
         painter.text(
-            pos2(head.center().x + 3.0, head.center().y),
+            badge.center(),
             Align2::CENTER_CENTER,
             track.label(),
-            FontId::monospace(11.0),
-            match track.kind {
-                TrackKind::Video => p.text_primary,
-                TrackKind::Audio => p.text_secondary,
-            },
+            FontId::monospace(10.5),
+            tint,
         );
 
+        let lane_rect = Rect::from_min_max(
+            pos2(body.left() + 1.0, body.top()),
+            pos2(body.right() - 1.0, body.bottom()),
+        );
         painter.rect(
-            body,
+            lane_rect,
             Metrics::RADIUS_XS_C,
             p.track_bg,
-            Stroke::new(1.0, p.divider),
+            Stroke::new(1.0, p.divider.gamma_multiply(0.7)),
             StrokeKind::Inside,
         );
 
@@ -526,18 +627,12 @@ fn draw_tracks(
 }
 
 fn draw_grid(painter: &egui::Painter, p: &Palette, body: Rect, view: &TimelineView) {
-    for tick in visible_ticks(view, 400) {
+    // Major ticks only: subtle vertical rhythm without graph-paper noise.
+    for tick in visible_ticks(view, 400).into_iter().filter(|t| t.major) {
         let x = body.left() + tick.x;
         painter.line_segment(
             [pos2(x, body.top()), pos2(x, body.bottom())],
-            Stroke::new(
-                1.0,
-                if tick.major {
-                    p.divider
-                } else {
-                    p.divider.gamma_multiply(0.5)
-                },
-            ),
+            Stroke::new(1.0, p.divider.gamma_multiply(0.6)),
         );
     }
 }
@@ -591,45 +686,114 @@ fn draw_clip(
         TrackKind::Audio => p.clip_audio,
     };
     let fill = if selected {
-        fill.gamma_multiply(1.15)
+        fill.gamma_multiply(1.12)
     } else {
         fill
     };
+    let top_accent = match (kind, selected) {
+        (TrackKind::Video, true) => p.clip_selected,
+        (TrackKind::Video, false) => p.accent.gamma_multiply(0.85),
+        (TrackKind::Audio, true) => p.cyan,
+        (TrackKind::Audio, false) => p.cyan.gamma_multiply(0.75),
+    };
     let stroke = if selected {
-        Stroke::new(2.0, p.clip_selected)
+        Stroke::new(1.5, p.clip_selected)
     } else {
-        Stroke::new(1.0, p.border_strong.gamma_multiply(0.7))
+        Stroke::new(1.0, p.border_strong.gamma_multiply(0.55))
     };
 
     painter.rect(clip_rect, CLIP_RADIUS, fill, stroke, StrokeKind::Inside);
 
-    // Selection rail, so selection survives at very small clip widths.
-    if selected {
-        painter.rect_filled(
-            Rect::from_min_size(clip_rect.min, vec2(3.0, clip_rect.height())),
-            CLIP_RADIUS,
-            p.clip_selected,
-        );
+    // Refined top accent header bar (NLE clip signature).
+    let header_bar = Rect::from_min_size(
+        pos2(clip_rect.left() + 1.0, clip_rect.top() + 1.0),
+        vec2((clip_rect.width() - 2.0).max(0.0), 3.0),
+    );
+    painter.rect_filled(
+        header_bar,
+        egui::CornerRadius {
+            nw: CLIP_RADIUS.saturating_sub(1),
+            ne: CLIP_RADIUS.saturating_sub(1),
+            sw: 0,
+            se: 0,
+        },
+        top_accent,
+    );
+
+    // Tactile trim handle grips on left and right edges when selected.
+    if selected && clip_rect.width() > 36.0 {
+        let grip_h = (clip_rect.height() * 0.34).clamp(10.0, 18.0);
+        let grip_y = clip_rect.center().y - grip_h * 0.5 + 1.0;
+        let grip_color = p.on_clip.gamma_multiply(0.65);
+        for gx in [clip_rect.left() + 4.5, clip_rect.right() - 6.5] {
+            painter.rect_filled(
+                Rect::from_min_size(pos2(gx, grip_y), vec2(2.0, grip_h)),
+                egui::CornerRadius::same(1),
+                grip_color,
+            );
+        }
     }
 
     // Label, only when there is room for it.
     if clip_rect.width() > 42.0 {
-        let text_left = clip_rect.left() + if selected { 9.0 } else { 6.0 };
-        let text = painter.with_clip_rect(clip_rect.shrink(4.0));
-        text.text(
-            pos2(text_left, clip_rect.center().y),
-            Align2::LEFT_CENTER,
-            ellipsize(
-                &entry.clip.name,
-                ((clip_rect.width() - 12.0) / 6.5) as usize,
-            ),
-            FontId::proportional(11.0),
-            if kind == TrackKind::Video {
-                p.on_clip
-            } else {
-                p.text_secondary
+        let text_left = clip_rect.left() + if selected { 12.0 } else { 8.0 };
+        let dur_label = format_clip_duration(timeline_end.saturating_sub(timeline_start));
+        let show_dur = clip_rect.width() > 150.0;
+        let right_reserve = if show_dur {
+            58.0
+        } else if selected {
+            14.0
+        } else {
+            8.0
+        };
+        let name_budget = (clip_rect.right() - text_left - right_reserve).max(16.0);
+
+        let text = painter.with_clip_rect(clip_rect.shrink(3.0));
+        let mut job = egui::text::LayoutJob::single_section(
+            entry.clip.name.clone(),
+            egui::TextFormat {
+                font_id: FontId::proportional(11.5),
+                color: if kind == TrackKind::Video {
+                    p.on_clip
+                } else {
+                    p.text_secondary
+                },
+                ..Default::default()
             },
         );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(name_budget);
+        let galley = text.layout_job(job);
+        text.galley(
+            pos2(
+                text_left,
+                clip_rect.center().y - galley.size().y * 0.5 + 1.0,
+            ),
+            galley,
+            egui::Color32::WHITE,
+        );
+
+        if show_dur {
+            let dur_right = clip_rect.right() - if selected { 12.0 } else { 8.0 };
+            text.text(
+                pos2(dur_right, clip_rect.center().y + 1.0),
+                Align2::RIGHT_CENTER,
+                dur_label,
+                FontId::monospace(10.0),
+                p.on_clip.gamma_multiply(0.6),
+            );
+        }
+    }
+}
+
+fn format_clip_duration(d: Time) -> String {
+    let total_secs = d.micros().max(0) / 1_000_000;
+    let h = total_secs / 3_600;
+    let m = (total_secs / 60) % 60;
+    let s = total_secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
     }
 }
 
@@ -651,13 +815,13 @@ fn draw_playhead(
         [pos2(x, ruler.bottom()), pos2(x, rect.bottom() - 4.0)],
         Stroke::new(1.5, p.playhead),
     );
-    // Shield handle in the ruler: top rectangular cap tapering to the line.
+    // Low-profile shield cap anchored at the ruler base so it clears timestamps.
     let head = vec![
-        pos2(x - 5.5, ruler.bottom() - 13.0),
-        pos2(x + 5.5, ruler.bottom() - 13.0),
-        pos2(x + 5.5, ruler.bottom() - 6.0),
-        pos2(x, ruler.bottom()),
-        pos2(x - 5.5, ruler.bottom() - 6.0),
+        pos2(x - 5.0, ruler.bottom() - 9.5),
+        pos2(x + 5.0, ruler.bottom() - 9.5),
+        pos2(x + 5.0, ruler.bottom() - 4.5),
+        pos2(x, ruler.bottom() + 0.5),
+        pos2(x - 5.0, ruler.bottom() - 4.5),
     ];
     painter.add(egui::Shape::convex_polygon(head, p.playhead, Stroke::NONE));
 }
@@ -678,27 +842,21 @@ fn draw_empty_hint(
         return;
     }
 
-    let center = pos2(
-        (body_left + rect.right()) * 0.5,
-        (rect.top() + RULER_HEIGHT + rect.bottom()) * 0.5,
+    let ruler = Rect::from_min_max(
+        pos2(body_left, rect.top()),
+        pos2(rect.right(), rect.top() + RULER_HEIGHT),
     );
+    let (_, first_lane) = track_row(rect, ruler, 0, input.project.tracks.len());
+    let center = pos2((body_left + rect.right()) * 0.5, first_lane.center().y);
     let galley = painter.layout_no_wrap(
         input.empty_hint.to_owned(),
-        FontId::proportional(12.0),
+        FontId::proportional(11.5),
         p.text_muted,
-    );
-    let pill = Rect::from_center_size(center, vec2(galley.size().x + 24.0, 26.0));
-    painter.rect(
-        pill,
-        Metrics::RADIUS_SM_C,
-        p.bg_panel,
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
     );
     painter.galley(
         pos2(
-            pill.center().x - galley.size().x * 0.5,
-            pill.center().y - galley.size().y * 0.5,
+            center.x - galley.size().x * 0.5,
+            center.y - galley.size().y * 0.5,
         ),
         galley,
         p.text_muted,
@@ -728,21 +886,31 @@ fn handle_pointer(
         pos2(rect.right(), ruler.bottom()),
     );
 
-    // Scrubbing follows the raw pointer, not `response.dragged()`: egui stops
-    // reporting a drag as soon as the pointer leaves the widget rect, which
-    // made the playhead stick whenever the user dragged up or down out of the
-    // ruler. `scrubbing` latches on press-inside and releases anywhere.
-    let (pressed_pos, released, pointer_down, live_pos) = ui.input(|i| {
+    // Scrubbing follows the raw pointer once started, not `response.dragged()`:
+    // egui stops reporting a drag as soon as the pointer leaves the widget rect,
+    // which made the playhead stick whenever the user dragged up or down out of
+    // the ruler. However, a scrub or clip drag must only *start* on the frame
+    // the button is pressed (`primary_pressed`) and never while another widget
+    // (e.g. the timeline panel's resize handle) owns the drag — otherwise
+    // resizing the timeline upward moves `ruler_rect` over the old press origin
+    // and hijacks the resize gesture into a scrub.
+    let (just_pressed, pressed_pos, released, pointer_down, live_pos) = ui.input(|i| {
         (
+            i.pointer.primary_pressed(),
             i.pointer.press_origin(),
             i.pointer.any_released(),
             i.pointer.primary_down(),
             i.pointer.latest_pos(),
         )
     });
+    let press_pos = pressed_pos.or(live_pos);
+    let other_widget_dragging = ui.ctx().dragged_id().is_some_and(|id| id != response.id);
 
-    let started_in_ruler =
-        input.scrubbing || pressed_pos.is_some_and(|pos| ruler_rect.contains(pos));
+    let started_in_ruler = if other_widget_dragging {
+        false
+    } else {
+        input.scrubbing || (just_pressed && press_pos.is_some_and(|pos| ruler_rect.contains(pos)))
+    };
 
     if started_in_ruler && pointer_down {
         if let Some(pos) = live_pos {
@@ -754,7 +922,7 @@ fn handle_pointer(
                 precise: false,
             });
         }
-    } else if input.scrubbing && released {
+    } else if (input.scrubbing || started_in_ruler) && released {
         if let Some(pos) = live_pos {
             let x = (pos.x - body_left).max(0.0);
             let time = scrub_time(view, input, x);
@@ -775,17 +943,16 @@ fn handle_pointer(
     }
 
     // --- clip drag lifecycle -------------------------------------------
-    // Start a drag on the clip under the press point.
-    //
-    // Uses the raw press event rather than `response.drag_started()` for the
-    // same reason as scrubbing: once the pointer leaves the widget rect egui
-    // stops calling it a drag, and the clip would freeze mid-gesture.
-    let press_in_tracks = input.drag.is_none()
-        && pressed_pos
+    // Start a drag on the clip under the initial press point.
+    let press_in_tracks = !other_widget_dragging
+        && !input.scrubbing
+        && input.drag.is_none()
+        && just_pressed
+        && press_pos
             .is_some_and(|pos| pos.x >= body_left && rect.contains(pos) && pos.y > ruler.bottom());
 
     if press_in_tracks {
-        if let Some(pos) = pressed_pos {
+        if let Some(pos) = press_pos {
             let x = pos.x - body_left;
             let time = view.x_to_time(x.max(0.0));
             if let Some(hit) = hit_test(input, pos, time, body_left) {
@@ -1080,6 +1247,7 @@ fn handle_wheel(
     }
 }
 
+#[cfg(test)]
 fn ellipsize(text: &str, max_chars: usize) -> String {
     if max_chars < 4 {
         return String::new();

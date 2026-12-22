@@ -3,6 +3,10 @@ app:
   tagline: Drag a video in. Cut it losslessly.
 
 toolbar:
+  minimize: Minimize
+  maximize: Maximize
+  restore: Restore
+  close: Close
   import: Import video
   export: Export
   undo: Undo
@@ -48,7 +52,7 @@ update:
   launch_failed: "Cannot start installer"
 
 settings:
-  arrows: "Left and right arrows (← / →)"
+  arrows: "Arrow key step"
   frame_step: "One frame"
   time_step: "By seconds"
   seconds: " s"
@@ -67,6 +71,10 @@ settings:
   on: "On"
   off: "Off"
   close: Close
+  done: Done
+  general: General
+  language_hint: Interface language, applied immediately
+  capture_format: Image format
   saved: Settings saved
 
 theme:

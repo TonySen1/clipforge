@@ -9,18 +9,18 @@ use egui::{Color32, CornerRadius};
 pub struct Metrics;
 
 impl Metrics {
-    pub const RADIUS_XL: u8 = 18;
-    pub const RADIUS_LG: u8 = 14;
-    pub const RADIUS_MD: u8 = 10;
-    pub const RADIUS_SM: u8 = 7;
+    pub const RADIUS_XL: u8 = 16;
+    pub const RADIUS_LG: u8 = 12;
+    pub const RADIUS_MD: u8 = 8;
+    pub const RADIUS_SM: u8 = 6;
     pub const RADIUS_XS: u8 = 4;
 
-    pub const TOOLBAR_HEIGHT: f32 = 56.0;
-    pub const STATUS_HEIGHT: f32 = 28.0;
-    pub const TIMELINE_DEFAULT_HEIGHT: f32 = 236.0;
-    pub const TRANSPORT_HEIGHT: f32 = 40.0;
-    pub const GAP: f32 = 10.0;
-    pub const CONTROL_HEIGHT: f32 = 30.0;
+    pub const TOOLBAR_HEIGHT: f32 = 48.0;
+    pub const STATUS_HEIGHT: f32 = 26.0;
+    pub const TIMELINE_DEFAULT_HEIGHT: f32 = 228.0;
+    pub const TRANSPORT_HEIGHT: f32 = 44.0;
+    pub const GAP: f32 = 8.0;
+    pub const CONTROL_HEIGHT: f32 = 28.0;
 
     pub const RADIUS_LG_C: CornerRadius = CornerRadius::same(Self::RADIUS_LG);
     pub const RADIUS_MD_C: CornerRadius = CornerRadius::same(Self::RADIUS_MD);
@@ -102,31 +102,31 @@ pub struct Palette {
 impl Palette {
     pub const LIGHT: Self = Self {
         dark: false,
-        bg_base: Color32::from_rgb(0xEE, 0xF1, 0xF6),
-        bg_panel: Color32::from_rgb(0xF8, 0xF9, 0xFC),
+        bg_base: Color32::from_rgb(0xF1, 0xF2, 0xF4),
+        bg_panel: Color32::from_rgb(0xF7, 0xF8, 0xFA),
         bg_elevated: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        bg_sunken: Color32::from_rgb(0xE4, 0xE8, 0xEF),
+        bg_sunken: Color32::from_rgb(0xE7, 0xE9, 0xED),
         bg_hover: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        bg_stage: Color32::from_rgb(0xE4, 0xE9, 0xF2),
+        bg_stage: Color32::from_rgb(0xEA, 0xEC, 0xEF),
         // Subtle elevated light card inside the stage so the empty state feels
         // inviting rather than a flat grey hole.
-        bg_stage_inset: Color32::from_rgb(0xEE, 0xF2, 0xF8),
-        track_bg: Color32::from_rgb(0xE9, 0xED, 0xF4),
-        text_primary: Color32::from_rgb(0x16, 0x1B, 0x22),
-        text_secondary: Color32::from_rgb(0x57, 0x60, 0x6C),
-        text_muted: Color32::from_rgb(0x8A, 0x94, 0xA3),
+        bg_stage_inset: Color32::from_rgb(0xF4, 0xF5, 0xF7),
+        track_bg: Color32::from_rgb(0xED, 0xEF, 0xF2),
+        text_primary: Color32::from_rgb(0x14, 0x15, 0x18),
+        text_secondary: Color32::from_rgb(0x52, 0x56, 0x60),
+        text_muted: Color32::from_rgb(0x82, 0x87, 0x94),
         text_on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        accent: Color32::from_rgb(0x3E, 0x7D, 0xC4),
-        accent_hover: Color32::from_rgb(0x2F, 0x6B, 0xB0),
-        accent_soft: Color32::from_rgba_unmultiplied_const(0x3E, 0x7D, 0xC4, 0x24),
-        cyan: Color32::from_rgb(0x12, 0x8C, 0xA8),
+        accent: Color32::from_rgb(0x2F, 0x72, 0xDE),
+        accent_hover: Color32::from_rgb(0x22, 0x60, 0xC7),
+        accent_soft: Color32::from_rgba_unmultiplied_const(0x2F, 0x72, 0xDE, 0x21),
+        cyan: Color32::from_rgb(0x15, 0x9A, 0x82),
         violet: Color32::from_rgb(0x6F, 0x5B, 0xC8),
-        border: Color32::from_rgb(0xD6, 0xDC, 0xE5),
-        border_strong: Color32::from_rgb(0xB9, 0xC2, 0xCF),
-        divider: Color32::from_rgb(0xE4, 0xE8, 0xEF),
-        clip_video: Color32::from_rgb(0xBF, 0xD4, 0xF2),
-        clip_audio: Color32::from_rgb(0xC2, 0xE8, 0xDC),
-        clip_selected: Color32::from_rgb(0x3E, 0x7D, 0xC4),
+        border: Color32::from_rgb(0xD5, 0xD8, 0xDF),
+        border_strong: Color32::from_rgb(0xB8, 0xBD, 0xC8),
+        divider: Color32::from_rgb(0xE4, 0xE6, 0xEC),
+        clip_video: Color32::from_rgb(0xC7, 0xDD, 0xFC),
+        clip_audio: Color32::from_rgb(0xC3, 0xEA, 0xE0),
+        clip_selected: Color32::from_rgb(0x2F, 0x72, 0xDE),
         playhead: Color32::from_rgb(0xE0, 0x44, 0x3E),
         warning: Color32::from_rgb(0xB2, 0x6A, 0x00),
         error: Color32::from_rgb(0xC6, 0x28, 0x28),
@@ -136,51 +136,53 @@ impl Palette {
         scrim_modal: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 64),
         scrim_overlay: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 150),
         scrim_chip: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 150),
-        shadow: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 90),
-        // The light well is ~232 grey, so on-stage text has to be dark.
-        on_stage_primary: Color32::from_rgb(0x33, 0x3B, 0x46),
-        on_stage_muted: Color32::from_rgb(0x6B, 0x74, 0x82),
-        on_clip: Color32::from_rgb(0x1A, 0x2A, 0x3D),
+        shadow: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 80),
+        // The light well is ~234 grey, so on-stage text has to be dark.
+        on_stage_primary: Color32::from_rgb(0x2C, 0x30, 0x38),
+        on_stage_muted: Color32::from_rgb(0x6A, 0x70, 0x7D),
+        on_clip: Color32::from_rgb(0x16, 0x26, 0x3B),
         progress_highlight: Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 38),
         progress_stripe: Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 46),
     };
 
     pub const DARK: Self = Self {
         dark: true,
-        bg_base: Color32::from_rgb(0x0B, 0x0E, 0x13),
-        bg_panel: Color32::from_rgb(0x12, 0x16, 0x1D),
-        bg_elevated: Color32::from_rgb(0x1A, 0x1F, 0x29),
-        bg_sunken: Color32::from_rgb(0x07, 0x09, 0x0D),
-        bg_hover: Color32::from_rgb(0x22, 0x2A, 0x36),
-        bg_stage: Color32::from_rgb(0x08, 0x0B, 0x10),
-        bg_stage_inset: Color32::from_rgb(0x0D, 0x11, 0x19),
-        track_bg: Color32::from_rgb(0x0F, 0x14, 0x1C),
-        text_primary: Color32::from_rgb(0xE8, 0xED, 0xF5),
-        text_secondary: Color32::from_rgb(0xA3, 0xAD, 0xBC),
-        text_muted: Color32::from_rgb(0x6D, 0x78, 0x89),
+        // Pure neutral studio graphite: avoids colour-cast bias when judging
+        // video frames and removes the blue-slate web-template look.
+        bg_base: Color32::from_rgb(0x11, 0x11, 0x14),
+        bg_panel: Color32::from_rgb(0x17, 0x17, 0x1B),
+        bg_elevated: Color32::from_rgb(0x20, 0x20, 0x26),
+        bg_sunken: Color32::from_rgb(0x0A, 0x0A, 0x0C),
+        bg_hover: Color32::from_rgb(0x2A, 0x2A, 0x32),
+        bg_stage: Color32::from_rgb(0x0D, 0x0D, 0x10),
+        bg_stage_inset: Color32::from_rgb(0x14, 0x14, 0x18),
+        track_bg: Color32::from_rgb(0x13, 0x13, 0x17),
+        text_primary: Color32::from_rgb(0xF0, 0xF0, 0xF4),
+        text_secondary: Color32::from_rgb(0xA1, 0xA1, 0xAA),
+        text_muted: Color32::from_rgb(0x6E, 0x6E, 0x78),
         text_on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        accent: Color32::from_rgb(0x4F, 0x9C, 0xFF),
-        accent_hover: Color32::from_rgb(0x74, 0xB4, 0xFF),
-        accent_soft: Color32::from_rgba_unmultiplied_const(0x4F, 0x9C, 0xFF, 0x29),
-        cyan: Color32::from_rgb(0x63, 0xE6, 0xFF),
-        violet: Color32::from_rgb(0xA7, 0x8B, 0xFA),
-        border: Color32::from_rgb(0x25, 0x2D, 0x3A),
-        border_strong: Color32::from_rgb(0x3A, 0x45, 0x56),
-        divider: Color32::from_rgb(0x1C, 0x23, 0x30),
-        clip_video: Color32::from_rgb(0x2B, 0x4A, 0x73),
-        clip_audio: Color32::from_rgb(0x1F, 0x4A, 0x42),
-        clip_selected: Color32::from_rgb(0x4F, 0x9C, 0xFF),
-        playhead: Color32::from_rgb(0xFF, 0x5B, 0x55),
-        warning: Color32::from_rgb(0xE0, 0xA0, 0x30),
-        error: Color32::from_rgb(0xFF, 0x6B, 0x6B),
-        success: Color32::from_rgb(0x4C, 0xD0, 0x7D),
-        scrim_modal: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 150),
-        scrim_overlay: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 150),
-        scrim_chip: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 150),
-        shadow: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 90),
-        on_stage_primary: Color32::from_rgb(0xC8, 0xD3, 0xE2),
-        on_stage_muted: Color32::from_rgb(0x74, 0x81, 0x94),
-        on_clip: Color32::from_rgb(0xE8, 0xED, 0xF5),
+        accent: Color32::from_rgb(0x4C, 0x8D, 0xF6),
+        accent_hover: Color32::from_rgb(0x68, 0xA1, 0xFA),
+        accent_soft: Color32::from_rgba_unmultiplied_const(0x4C, 0x8D, 0xF6, 0x28),
+        cyan: Color32::from_rgb(0x3B, 0xBF, 0xA6),
+        violet: Color32::from_rgb(0x9B, 0x8A, 0xFB),
+        border: Color32::from_rgb(0x2E, 0x2E, 0x37),
+        border_strong: Color32::from_rgb(0x42, 0x42, 0x4E),
+        divider: Color32::from_rgb(0x23, 0x23, 0x2A),
+        clip_video: Color32::from_rgb(0x24, 0x3B, 0x5C),
+        clip_audio: Color32::from_rgb(0x1B, 0x42, 0x3B),
+        clip_selected: Color32::from_rgb(0x5B, 0x9B, 0xFF),
+        playhead: Color32::from_rgb(0xF0, 0x52, 0x52),
+        warning: Color32::from_rgb(0xE5, 0xA9, 0x3B),
+        error: Color32::from_rgb(0xF0, 0x64, 0x64),
+        success: Color32::from_rgb(0x46, 0xC4, 0x78),
+        scrim_modal: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 155),
+        scrim_overlay: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 155),
+        scrim_chip: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 155),
+        shadow: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 115),
+        on_stage_primary: Color32::from_rgb(0xD4, 0xD4, 0xDC),
+        on_stage_muted: Color32::from_rgb(0x7A, 0x7A, 0x86),
+        on_clip: Color32::from_rgb(0xEE, 0xF2, 0xF9),
         progress_highlight: Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 38),
         progress_stripe: Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 46),
     };

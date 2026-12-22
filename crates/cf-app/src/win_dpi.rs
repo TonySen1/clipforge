@@ -91,17 +91,35 @@ mod win32 {
     use std::ffi::c_void;
     use std::mem;
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, NTSTATUS, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, NTSTATUS, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
-    use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, GWL_EXSTYLE, GWL_STYLE, MINMAXINFO, SIZE_MINIMIZED, SWP_NOMOVE, SWP_NOSIZE,
-        WINDOWPOS, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-        WM_NCDESTROY, WM_SIZE, WM_WINDOWPOSCHANGING,
+        GetClientRect, IsZoomed, MINMAXINFO, SIZE_MINIMIZED, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS,
+        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_NCDESTROY,
+        WM_NCHITTEST, WM_SIZE, WM_WINDOWPOSCHANGING,
     };
+
+    fn resize_hit(x: i32, y: i32, width: i32, height: i32, edge: i32) -> u32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+            HTTOPRIGHT,
+        };
+        match (x < edge, x >= width - edge, y < edge, y >= height - edge) {
+            (true, _, true, _) => HTTOPLEFT,
+            (_, true, true, _) => HTTOPRIGHT,
+            (true, _, _, true) => HTBOTTOMLEFT,
+            (_, true, _, true) => HTBOTTOMRIGHT,
+            (true, _, _, _) => HTLEFT,
+            (_, true, _, _) => HTRIGHT,
+            (_, _, true, _) => HTTOP,
+            (_, _, _, true) => HTBOTTOM,
+            _ => HTCLIENT,
+        }
+    }
 
     /// Unique identifier for our ComCtl32 window subclass (`"CFDP"`).
     const SUBCLASS_ID: usize = 0x4346_4450;
@@ -208,6 +226,33 @@ mod win32 {
         let state_ptr = dw_ref_data as *mut DpiSubclassState;
 
         match msg {
+            WM_NCHITTEST => {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLIENT};
+                let mut rect = RECT::default();
+                // The maximized outer frame extends beyond the work area.
+                // Hit-test in the same client coordinates as the painted controls.
+                let mut point = POINT {
+                    x: lparam as i16 as i32,
+                    y: (lparam >> 16) as i16 as i32,
+                };
+                if GetClientRect(hwnd, &mut rect) == 0 || ScreenToClient(hwnd, &mut point) == 0 {
+                    return DefSubclassProc(hwnd, msg, wparam, lparam);
+                }
+                let POINT { x, y } = point;
+                let width = rect.right - rect.left;
+                if IsZoomed(hwnd) == 0 {
+                    let edge = (5 * GetDpiForWindow(hwnd) as i32 + 48) / 96;
+                    let hit = resize_hit(x, y, width, rect.bottom - rect.top, edge);
+                    if hit != HTCLIENT {
+                        return hit as LRESULT;
+                    }
+                }
+                if crate::title_bar::is_caption(x, y, width) {
+                    HTCAPTION as LRESULT
+                } else {
+                    HTCLIENT as LRESULT
+                }
+            }
             WM_ENTERSIZEMOVE => {
                 (*state_ptr).in_size_move = true;
                 DefSubclassProc(hwnd, msg, wparam, lparam)
@@ -299,20 +344,10 @@ mod win32 {
                         .unwrap_or_else(|| GetDpiForWindow(hwnd));
                     let (min_w, min_h) =
                         logic::scale_logical_min_size((*state_ptr).min_inner_logical, dpi);
-                    let mut rect = RECT {
-                        left: 0,
-                        top: 0,
-                        right: min_w,
-                        bottom: min_h,
-                    };
-                    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-                    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                    let effective_dpi = if dpi == 0 { logic::BASE_DPI } else { dpi };
-                    if AdjustWindowRectExForDpi(&mut rect, style, 0, ex_style, effective_dpi) != 0 {
-                        let mmi = &mut *(lparam as *mut MINMAXINFO);
-                        mmi.ptMinTrackSize.x = rect.right - rect.left;
-                        mmi.ptMinTrackSize.y = rect.bottom - rect.top;
-                    }
+                    // With decorations disabled the entire window is client area.
+                    let mmi = &mut *(lparam as *mut MINMAXINFO);
+                    mmi.ptMinTrackSize.x = min_w;
+                    mmi.ptMinTrackSize.y = min_h;
                 }
                 res
             }

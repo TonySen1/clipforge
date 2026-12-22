@@ -155,6 +155,13 @@ fn assemble(
         );
     }
 
+    // Keep the README screenshots available offline in both distributions.
+    std::fs::create_dir_all(out_dir.join("assets"))?;
+    for name in ["assets/clipforge.png", "assets/clipforge-editor.png"] {
+        std::fs::copy(root.join(name), out_dir.join(name))
+            .with_context(|| format!("copying {name}"))?;
+    }
+
     for name in ["README.md", "THIRD_PARTY.md", "LICENSE"] {
         let source = root.join(name);
         if source.is_file() {

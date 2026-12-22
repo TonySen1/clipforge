@@ -3,6 +3,10 @@ app:
   tagline: 拖入视频，即刻无损剪切。
 
 toolbar:
+  minimize: 最小化
+  maximize: 最大化
+  restore: 还原
+  close: 关闭
   import: 导入视频
   export: 导出
   undo: 撤销
@@ -48,7 +52,7 @@ update:
   launch_failed: "无法启动安装向导"
 
 settings:
-  arrows: "左右方向键（← / →）"
+  arrows: "方向键步进"
   frame_step: "逐帧"
   time_step: "按秒跳转"
   seconds: " 秒"
@@ -67,6 +71,10 @@ settings:
   on: 开
   off: 关
   close: 关闭
+  done: 完成
+  general: 通用
+  language_hint: 界面显示语言，切换后立即生效
+  capture_format: 图片格式
   saved: 设置已保存
 
 theme:
