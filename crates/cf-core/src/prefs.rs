@@ -133,6 +133,9 @@ pub struct Preferences {
     pub theme: ThemeMode,
     pub locale: Locale,
     pub last_import_dir: Option<PathBuf>,
+    /// Remember the directory of the last export and default future exports there.
+    pub remember_export_dir: bool,
+    pub last_export_dir: Option<PathBuf>,
     pub ffmpeg_path: Option<PathBuf>,
     /// Preferred preview height cap; resolution is further capped by source.
     pub preview_max_height: u32,
@@ -187,6 +190,8 @@ impl Default for Preferences {
             theme: ThemeMode::System,
             locale: Locale::En,
             last_import_dir: None,
+            remember_export_dir: true,
+            last_export_dir: None,
             ffmpeg_path: None,
             preview_max_height: 720,
             preview_muted: true,
@@ -322,6 +327,8 @@ mod tests {
             theme: ThemeMode::Dark,
             locale: Locale::ZhCn,
             last_import_dir: Some(PathBuf::from("C:/media")),
+            remember_export_dir: false,
+            last_export_dir: Some(PathBuf::from("D:/exports")),
             ffmpeg_path: None,
             preview_max_height: 720,
             preview_quality: PreviewQuality::default(),
@@ -369,5 +376,7 @@ mod tests {
         assert_eq!(parsed.locale, Locale::En);
         assert_eq!(parsed.preview_max_height, 720);
         assert_eq!(parsed.preview_quality, PreviewQuality::Full);
+        assert!(parsed.remember_export_dir);
+        assert_eq!(parsed.last_export_dir, None);
     }
 }

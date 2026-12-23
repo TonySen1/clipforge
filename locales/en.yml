@@ -24,6 +24,9 @@ preview:
   empty: No video loaded
   hint: Drop a video here, or click “Import video”.
 
+transport:
+  timecode_hint: "Click to enter a timecode and jump (e.g. 01:23.500)"
+
 timeline:
   title: Timeline
   empty: Timeline is empty
@@ -165,6 +168,9 @@ export:
   title: Export
   output: Output file
   container: Container
+  remember_dir: Remember last export folder
+  remember_dir_on: Default future exports to the last folder you chose
+  remember_dir_off: Default future exports next to the source video
   no_output: No output file chosen
   browse: Browse…
   mode: Mode

@@ -4,6 +4,7 @@
 //! timeline: unboxed tabular timecode on the left, balanced playback controls
 //! centered optically, and a clean speaker + volume slider on the right.
 
+use crate::i18n::tr;
 use crate::icons::{paint_centered, Icon, IconSet};
 use crate::theme::{Metrics, Palette};
 use cf_core::time::Time;
@@ -19,6 +20,37 @@ pub enum TransportAction {
     Capture,
     /// Volume changed in 0.0..=1.0.
     Volume(f32),
+    /// Jump the playhead to the given timeline position.
+    Seek(Time),
+}
+
+/// UI state for inline editing of the transport bar's playhead timecode.
+#[derive(Clone, Debug, Default)]
+pub struct TimecodeEditState {
+    editing: bool,
+    buffer: String,
+    initial: String,
+    just_started: bool,
+}
+
+impl TimecodeEditState {
+    pub fn is_editing(&self) -> bool {
+        self.editing
+    }
+
+    pub fn cancel(&mut self) {
+        self.editing = false;
+        self.just_started = false;
+        self.buffer.clear();
+        self.initial.clear();
+    }
+
+    fn begin(&mut self, current: String) {
+        self.editing = true;
+        self.just_started = true;
+        self.buffer = current.clone();
+        self.initial = current;
+    }
 }
 
 /// Which editing controls are currently usable.
@@ -69,6 +101,7 @@ pub fn transport(
     volume: f32,
     enabled: bool,
     icons: Option<&IconSet>,
+    timecode_edit: &mut TimecodeEditState,
 ) -> Option<TransportAction> {
     let mut action = None;
     let active = p.text_primary;
@@ -79,7 +112,8 @@ pub fn transport(
     let bar = Rect::from_min_size(row.min, vec2(row.width(), height));
 
     let response = ui.allocate_rect(bar, Sense::hover());
-    let painter = ui.painter();
+    let painter = ui.painter().clone();
+    let painter = &painter;
 
     // Dedicated transport strip surface with a clean 1 px top hairline.
     painter.rect_filled(bar, 0.0, p.bg_panel);
@@ -90,13 +124,23 @@ pub fn transport(
 
     const PAD_X: f32 = 16.0;
 
-    // --- timecode readout, left aligned (unboxed tabular monospace) -----
+    // --- timecode readout, left aligned (inline-editable when enabled) ---
     let time_color = if enabled { active } else { idle };
+    let position_str = format_timecode(position);
     let position_text = painter.layout_no_wrap(
-        format_timecode(position),
+        position_str.clone(),
         egui::FontId::monospace(12.5),
         time_color,
     );
+    let min_pos_width = painter
+        .layout_no_wrap(
+            "00:00:00.000".to_owned(),
+            egui::FontId::monospace(12.5),
+            time_color,
+        )
+        .size()
+        .x;
+    let slot_width = position_text.size().x.max(min_pos_width);
     let slash_text = painter.layout_no_wrap("/".to_owned(), egui::FontId::proportional(11.5), idle);
     let duration_text = painter.layout_no_wrap(
         format_timecode(duration),
@@ -104,13 +148,147 @@ pub fn transport(
         idle,
     );
 
-    let mut x = bar.left() + PAD_X;
-    painter.galley(
-        pos2(x, bar.center().y - position_text.size().y * 0.5),
-        position_text.clone(),
-        time_color,
-    );
-    x += position_text.size().x + 7.0;
+    if !enabled {
+        timecode_edit.cancel();
+    }
+
+    let pos_left = bar.left() + PAD_X;
+    let mut right_edge = pos_left + slot_width;
+
+    if !enabled {
+        painter.galley(
+            pos2(pos_left, bar.center().y - position_text.size().y * 0.5),
+            position_text.clone(),
+            time_color,
+        );
+    } else if !timecode_edit.editing {
+        let pos_rect = Rect::from_min_size(
+            pos2(pos_left - 6.0, bar.center().y - 11.0),
+            vec2(slot_width + 12.0, 22.0),
+        );
+        let hit = ui
+            .interact(
+                pos_rect,
+                ui.scope_id().with("transport_timecode"),
+                Sense::click(),
+            )
+            .on_hover_text(tr("transport.timecode_hint"));
+        if hit.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            let hover_fill = if p.dark { p.bg_hover } else { p.bg_elevated };
+            painter.rect(
+                pos_rect,
+                Metrics::RADIUS_XS_C,
+                hover_fill,
+                Stroke::new(1.0, p.border),
+                StrokeKind::Inside,
+            );
+        }
+        painter.galley(
+            pos2(pos_left, bar.center().y - position_text.size().y * 0.5),
+            position_text.clone(),
+            time_color,
+        );
+        if hit.clicked() {
+            timecode_edit.begin(position_str);
+        }
+    } else {
+        let edit_w = (slot_width + 16.0).max(104.0);
+        let edit_rect = Rect::from_min_size(
+            pos2(pos_left - 8.0, bar.center().y - 13.0),
+            vec2(edit_w, 26.0),
+        );
+        let inner_pill = edit_rect.shrink(2.0);
+        right_edge = edit_rect.right();
+        let valid = Time::parse_timecode(&timecode_edit.buffer).is_some();
+        let edit_id = ui.scope_id().with("transport_timecode_input");
+        let was_just_started = timecode_edit.just_started;
+
+        // Match `segmented_compact` two-layer capsule styling.
+        painter.rect(
+            edit_rect,
+            Metrics::RADIUS_SM_C,
+            p.bg_sunken,
+            Stroke::new(1.0, if valid { p.divider } else { p.error }),
+            StrokeKind::Inside,
+        );
+        let pill_fill = if p.dark { p.bg_hover } else { p.bg_elevated };
+        let pill_stroke = Stroke::new(1.0, if valid { p.border } else { p.error });
+        painter.rect(
+            inner_pill,
+            Metrics::RADIUS_XS_C,
+            pill_fill,
+            pill_stroke,
+            StrokeKind::Inside,
+        );
+
+        let text_rect = Rect::from_min_size(
+            pos2(pos_left, inner_pill.top()),
+            vec2(
+                (inner_pill.right() - 6.0 - pos_left).max(60.0),
+                inner_pill.height(),
+            ),
+        );
+
+        let mut output = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                // `TextEditStyle` enforces `spacing.interact_size.y` (28 px globally) as a
+                // minimum height, which would push the field down past `inner_pill`. Match the
+                // pill height so `LEFT_CENTER` aligns the text to `bar.center().y` exactly.
+                ui.spacing_mut().interact_size.y = inner_pill.height();
+                let visuals = &mut ui.style_mut().visuals;
+                // `selection.stroke.color` paints the glyphs inside a text selection; keeping
+                // it `text_primary` keeps selected text crisp (and `.frame(Frame::NONE)`
+                // already suppresses any focus border).
+                visuals.selection.stroke = Stroke::new(1.0, p.text_primary);
+                visuals.override_text_color = Some(p.text_primary);
+
+                egui::TextEdit::singleline(&mut timecode_edit.buffer)
+                    .id(edit_id)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .font(egui::FontId::monospace(12.5))
+                    .align(egui::Align2::LEFT_CENTER)
+                    .desired_width(text_rect.width())
+                    .show(ui)
+            })
+            .inner;
+
+        if was_just_started {
+            output.response.request_focus();
+            let range = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(timecode_edit.buffer.chars().count()),
+            );
+            output.state.cursor.set_char_range(Some(range));
+            output.state.store(ui.ctx(), output.response.id);
+            timecode_edit.just_started = false;
+        } else {
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+            if escape && (output.response.has_focus() || output.response.lost_focus()) {
+                timecode_edit.cancel();
+                output.response.surrender_focus();
+            } else if output.response.lost_focus() && enter {
+                if let Some(target) = Time::parse_timecode(&timecode_edit.buffer) {
+                    action = Some(TransportAction::Seek(target.clamp(Time::ZERO, duration)));
+                    timecode_edit.cancel();
+                } else {
+                    output.response.request_focus();
+                }
+            } else if output.response.lost_focus() {
+                if timecode_edit.buffer != timecode_edit.initial {
+                    if let Some(target) = Time::parse_timecode(&timecode_edit.buffer) {
+                        action = Some(TransportAction::Seek(target.clamp(Time::ZERO, duration)));
+                    }
+                }
+                timecode_edit.cancel();
+            }
+        }
+    }
+
+    let mut x = right_edge + 7.0;
     painter.galley(
         pos2(x, bar.center().y - slash_text.size().y * 0.5),
         slash_text.clone(),
@@ -425,5 +603,116 @@ fn draw_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: egui::Co
             let body = Rect::from_center_size(pos2(c.x - 3.0, c.y), vec2(5.0, 6.0));
             painter.rect_filled(body, 1.0, color);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme;
+    use cf_core::ThemeMode;
+
+    #[test]
+    fn timecode_editor_is_vertically_centered_and_selected_text_is_visible() {
+        let ctx = egui::Context::default();
+        let palette = theme::apply(&ctx, ThemeMode::Dark);
+        let mut edit = TimecodeEditState::default();
+        edit.begin("00:00:06.488".to_owned());
+
+        let bar_rect =
+            Rect::from_min_size(pos2(0.0, 100.0), vec2(800.0, Metrics::TRANSPORT_HEIGHT));
+
+        // Frame 1 starts editing (requests focus + selects all).
+        // Frame 2 paints the focused, fully-selected TextEdit.
+        let mut last_shapes = Vec::new();
+        for _ in 0..2 {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                ..Default::default()
+            });
+            egui::Area::new(egui::Id::unique("transport_test"))
+                .fixed_pos(bar_rect.min)
+                .show(&ctx, |ui| {
+                    ui.set_min_size(bar_rect.size());
+                    ui.set_max_size(bar_rect.size());
+                    transport(
+                        ui,
+                        &palette,
+                        Time(6_488_000),
+                        Time(12_266_000),
+                        false,
+                        false,
+                        0.8,
+                        true,
+                        None,
+                        &mut edit,
+                    );
+                });
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            last_shapes = out.shapes;
+        }
+
+        let mut edit_galley_center_y = None;
+        let mut duration_galley_center_y = None;
+        let mut selected_glyph_alpha_nonzero = false;
+
+        fn inspect_shape(
+            shape: &Shape,
+            edit_y: &mut Option<f32>,
+            dur_y: &mut Option<f32>,
+            visible_selected: &mut bool,
+        ) {
+            match shape {
+                Shape::Text(text) => {
+                    let s = text.galley.text();
+                    let center_y = text.pos.y + text.galley.size().y * 0.5;
+                    if s == "00:00:06.488" {
+                        *edit_y = Some(center_y);
+                        for row in &text.galley.rows {
+                            for v in &row.visuals.mesh.vertices {
+                                // Glyph vertices have UV coordinates outside the white pixel.
+                                if v.uv.x > 0.0 && v.color.a() > 0 {
+                                    *visible_selected = true;
+                                }
+                            }
+                        }
+                    } else if s == "00:00:12.266" {
+                        *dur_y = Some(center_y);
+                    }
+                }
+                Shape::Vec(shapes) => {
+                    for s in shapes {
+                        inspect_shape(s, edit_y, dur_y, visible_selected);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for clipped in &last_shapes {
+            inspect_shape(
+                &clipped.shape,
+                &mut edit_galley_center_y,
+                &mut duration_galley_center_y,
+                &mut selected_glyph_alpha_nonzero,
+            );
+        }
+
+        let edit_y = edit_galley_center_y.expect("editing timecode galley should be painted");
+        let dur_y = duration_galley_center_y.expect("duration timecode galley should be painted");
+        assert!(
+            (edit_y - dur_y).abs() <= 0.5,
+            "editing timecode y ({edit_y}) should align with duration y ({dur_y})"
+        );
+        assert!(
+            (edit_y - bar_rect.center().y).abs() <= 0.5,
+            "editing timecode y ({edit_y}) should center on bar ({})",
+            bar_rect.center().y
+        );
+        assert!(
+            selected_glyph_alpha_nonzero,
+            "selected timecode text must remain visible (non-zero alpha)"
+        );
     }
 }

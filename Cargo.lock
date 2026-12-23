@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "cf-app"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "cf-core",
  "cf-ui",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "cf-core"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "directories",
  "image",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "cf-ui"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "cf-core",
  "dark-light",
@@ -5599,7 +5599,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "cc",

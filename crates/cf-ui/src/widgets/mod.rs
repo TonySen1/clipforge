@@ -9,4 +9,4 @@ pub mod timeline;
 pub mod timeline_view;
 pub mod transport;
 
-pub use transport::TransportAction;
+pub use transport::{TimecodeEditState, TransportAction};

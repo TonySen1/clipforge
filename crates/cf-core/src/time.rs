@@ -73,6 +73,88 @@ impl Time {
         Some(Self(if negative { -total } else { total }))
     }
 
+    /// Parses a user-entered timecode into a non-negative `Time`.
+    ///
+    /// Accepts `HH:MM:SS[.fff]`, `MM:SS[.fff]`, or `SS[.fff]` (including `.5`).
+    /// Full-width Chinese IME punctuation and digits are normalized first.
+    /// Fractional digits beyond microseconds are truncated, while non-digit
+    /// characters anywhere in a part are rejected.
+    pub fn parse_timecode(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return None;
+        }
+
+        let normalized: String = trimmed
+            .chars()
+            .map(|ch| match ch {
+                '：' => ':',
+                ',' | '，' | '。' | '．' => '.',
+                '０'..='９' => (b'0' + (ch as u32 - '０' as u32) as u8) as char,
+                other => other,
+            })
+            .collect();
+
+        let parts: Vec<&str> = normalized.split(':').collect();
+        if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+
+        let parse_uint = |s: &str| -> Option<i64> {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse().ok()
+        };
+
+        let (hours, mins, secs_part) = match parts.as_slice() {
+            [s] => (0i64, 0i64, *s),
+            [m, s] => (0i64, parse_uint(m)?, *s),
+            [h, m, s] => (parse_uint(h)?, parse_uint(m)?, *s),
+            _ => return None,
+        };
+
+        let (whole_secs_str, frac_str) = match secs_part.split_once('.') {
+            Some((w, f)) => {
+                if f.contains('.') {
+                    return None;
+                }
+                (w, f)
+            }
+            None => (secs_part, ""),
+        };
+
+        if whole_secs_str.is_empty() && frac_str.is_empty() {
+            return None;
+        }
+        if !whole_secs_str.bytes().all(|b| b.is_ascii_digit())
+            || !frac_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+
+        let whole_secs: i64 = if whole_secs_str.is_empty() {
+            0
+        } else {
+            whole_secs_str.parse().ok()?
+        };
+
+        let mut micros = 0i64;
+        let mut scale = 100_000i64;
+        for ch in frac_str.chars().take(6) {
+            let digit = ch.to_digit(10)? as i64;
+            micros += digit * scale;
+            scale /= 10;
+        }
+
+        let total_secs = hours
+            .checked_mul(3_600)?
+            .checked_add(mins.checked_mul(60)?)?
+            .checked_add(whole_secs)?;
+        let total = total_secs.checked_mul(1_000_000)?.checked_add(micros)?;
+        Some(Self(total))
+    }
+
     pub fn saturating_add(self, rhs: Self) -> Self {
         Self(self.0.saturating_add(rhs.0))
     }
@@ -197,6 +279,46 @@ mod tests {
         assert_eq!(Time::parse_secs("0.0000009"), Some(Time(0)));
         assert_eq!(Time::parse_secs("-0.25"), Some(Time(-250_000)));
         assert_eq!(Time::parse_secs("N/A"), None);
+    }
+
+    #[test]
+    fn parses_timecode_variants_and_rejects_invalid() {
+        assert_eq!(
+            Time::parse_timecode("01:02:03.456"),
+            Some(Time(3_723_456_000))
+        );
+        assert_eq!(Time::parse_timecode("00:01:30"), Some(Time(90_000_000)));
+        assert_eq!(Time::parse_timecode("02:05"), Some(Time(125_000_000)));
+        assert_eq!(Time::parse_timecode("1:02.5"), Some(Time(62_500_000)));
+        assert_eq!(Time::parse_timecode("90"), Some(Time(90_000_000)));
+        assert_eq!(Time::parse_timecode("12.05"), Some(Time(12_050_000)));
+        assert_eq!(Time::parse_timecode(".5"), Some(Time(500_000)));
+        assert_eq!(
+            Time::parse_timecode("０１：０２：０３。５"),
+            Some(Time(3_723_500_000))
+        );
+        assert_eq!(Time::parse_timecode("01：23，500"), Some(Time(83_500_000)));
+        assert_eq!(Time::parse_timecode("  00:10  "), Some(Time(10_000_000)));
+
+        for invalid in [
+            "",
+            "   ",
+            "-00:01:00",
+            "abc",
+            "1:2:3:4",
+            "1::2",
+            ":30",
+            "00:01:",
+            "1.2.3",
+            ".",
+            "1:-2",
+        ] {
+            assert_eq!(
+                Time::parse_timecode(invalid),
+                None,
+                "expected None for {invalid:?}"
+            );
+        }
     }
 
     #[test]

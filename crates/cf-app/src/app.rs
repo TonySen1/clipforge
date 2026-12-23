@@ -165,6 +165,8 @@ pub struct ClipForgeApp {
     drag_before: Option<cf_core::Project>,
     /// True while the user is dragging the playhead on the ruler.
     scrubbing: bool,
+    /// Inline editor state for the transport bar's playhead timecode.
+    timecode_edit: cf_ui::widgets::TimecodeEditState,
 
     // --- audio ----------------------------------------------------------
     audio: crate::audio::AudioEngine,
@@ -297,6 +299,7 @@ impl ClipForgeApp {
             drag: None,
             drag_before: None,
             scrubbing: false,
+            timecode_edit: Default::default(),
 
             audio,
             audio_worker: crate::audio::AudioWorker::spawn(),
@@ -578,6 +581,7 @@ impl ClipForgeApp {
             self.prefs.preview_volume(),
             enabled,
             Some(&self.icons),
+            &mut self.timecode_edit,
         );
         if let Some(action) = action {
             self.handle_transport(action);
@@ -1161,10 +1165,12 @@ impl ClipForgeApp {
             return;
         }
 
-        let output = self
-            .export_output
-            .clone()
-            .unwrap_or_else(|| default_export_path(&real_output_stem(&project, &real)));
+        let output = self.export_output.clone().unwrap_or_else(|| {
+            default_export_path(
+                &real_output_stem(&project, &real),
+                self.preferred_export_dir(),
+            )
+        });
 
         match self.export_mode {
             ExportMode::Precise => {
@@ -1283,9 +1289,10 @@ impl ClipForgeApp {
         // hit Export, and it is also the one where compatibility checks matter.
         self.export_range = ExportRange::Timeline;
         if self.export_output.is_none() {
+            let preferred_dir = self.preferred_export_dir().map(PathBuf::from);
             if let Some(path) = self
                 .timeline_first_source()
-                .map(|source| default_export_path(&source))
+                .map(|source| default_export_path(&source, preferred_dir.as_deref()))
             {
                 self.export_output_text = path.display().to_string();
                 self.export_output = Some(path);
@@ -1295,6 +1302,71 @@ impl ClipForgeApp {
         self.export_log = None;
         self.refresh_export_plan();
         self.export_open = true;
+    }
+
+    /// Returns the remembered export directory when the preference is enabled
+    /// and the directory still exists on disk.
+    fn preferred_export_dir(&self) -> Option<&std::path::Path> {
+        if !self.prefs.remember_export_dir {
+            return None;
+        }
+        self.prefs
+            .last_export_dir
+            .as_deref()
+            .filter(|dir| dir.is_dir())
+    }
+
+    /// Persists the parent directory of an export path when memory is enabled.
+    fn remember_export_dir_from(&mut self, output: &std::path::Path) {
+        if !self.prefs.remember_export_dir {
+            return;
+        }
+        let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return;
+        };
+        if self.prefs.last_export_dir.as_deref() != Some(parent) {
+            self.prefs.last_export_dir = Some(parent.to_path_buf());
+            self.persist_prefs();
+        }
+    }
+
+    /// Updates `remember_export_dir` and immediately reflects the directory
+    /// switch in the dialog's output path when applicable.
+    fn apply_remember_export_dir(&mut self, enabled: bool) -> bool {
+        if self.prefs.remember_export_dir == enabled {
+            return false;
+        }
+        self.prefs.remember_export_dir = enabled;
+
+        let Some(current) = self.export_output.clone() else {
+            return true;
+        };
+        let Some(name) = current.file_name().map(|n| n.to_os_string()) else {
+            return true;
+        };
+
+        let next_dir = if enabled {
+            self.preferred_export_dir().map(PathBuf::from)
+        } else if current.parent() == self.prefs.last_export_dir.as_deref() {
+            self.timeline_first_source()
+                .and_then(|source| source.parent().map(PathBuf::from))
+        } else {
+            None
+        };
+
+        if let Some(dir) = next_dir {
+            let next = dir.join(name);
+            if next != current {
+                self.set_export_output(next);
+            }
+        }
+        true
+    }
+
+    fn set_remember_export_dir(&mut self, enabled: bool) {
+        if self.apply_remember_export_dir(enabled) {
+            self.persist_prefs();
+        }
     }
 
     /// Applies the dialog's edited text, if it parses as a usable path.
@@ -1316,17 +1388,25 @@ impl ClipForgeApp {
     }
 
     fn pick_export_output(&mut self) {
-        let mut dialog = rfd::FileDialog::new().add_filter("Video", &["mp4", "mkv", "mov"]);
+        let mut dialog = rfd::FileDialog::new().add_filter("Video", &["mp4", "mkv", "mov", "webm"]);
+        let mut dir_set = false;
         if let Some(current) = &self.export_output {
-            if let Some(parent) = current.parent() {
+            if let Some(parent) = current.parent().filter(|p| p.is_dir()) {
                 dialog = dialog.set_directory(parent);
+                dir_set = true;
             }
             if let Some(name) = current.file_name() {
                 dialog = dialog.set_file_name(name.to_string_lossy());
             }
         }
+        if !dir_set {
+            if let Some(dir) = self.preferred_export_dir() {
+                dialog = dialog.set_directory(dir);
+            }
+        }
 
         if let Some(path) = dialog.save_file() {
+            self.remember_export_dir_from(&path);
             self.set_export_output(path);
         }
     }
@@ -1355,6 +1435,8 @@ impl ClipForgeApp {
             self.export_blocker = Some(blocker);
             return;
         }
+
+        self.remember_export_dir_from(&output);
 
         let job = match self.export_mode {
             ExportMode::Precise => {
@@ -1491,6 +1573,7 @@ impl ClipForgeApp {
         self.export_running = None;
         match outcome {
             ExportEvent::Succeeded { output, log_tail } => {
+                self.remember_export_dir_from(&output);
                 self.export_progress.percent = 100.0;
                 self.export_log = Some(log_tail);
                 self.notify(StatusMessage::Exported(output.display().to_string()));
@@ -1521,6 +1604,7 @@ impl ClipForgeApp {
 
         let mut state = ExportDialogState {
             output_text: &mut self.export_output_text,
+            remember_export_dir: self.prefs.remember_export_dir,
             mode: self.export_mode,
             plan: self.export_plan.as_ref(),
             precise: self.export_precise_plan.as_ref(),
@@ -1557,6 +1641,9 @@ impl ClipForgeApp {
             ExportAction::SetSpeed(speed) => {
                 self.export_speed = speed;
                 self.refresh_export_plan();
+            }
+            ExportAction::SetRememberExportDir(enabled) => {
+                self.set_remember_export_dir(enabled);
             }
             ExportAction::SwitchToPrecise => {
                 self.export_mode = ExportMode::Precise;
@@ -1633,6 +1720,7 @@ impl ClipForgeApp {
         for action in actions {
             match action {
                 TimelineAction::Seek { time, precise } => {
+                    self.timecode_edit.cancel();
                     // A held pointer emits Seek every repaint, even at rest.
                     if self.scrubbing && !precise && time == self.project.playhead {
                         continue;
@@ -2045,6 +2133,7 @@ impl ClipForgeApp {
         self.drag = None;
         self.drag_before = None;
         self.scrubbing = false;
+        self.timecode_edit.cancel();
         self.timeline_view = Default::default();
         self.fit_timeline = true;
         self.follow_playhead = true;
@@ -2101,6 +2190,7 @@ impl ClipForgeApp {
             });
 
         self.stop_playback();
+        self.timecode_edit.cancel();
         self.project.set_playhead(target);
         self.reset_audio();
         self.request_seek(true);
@@ -2252,6 +2342,14 @@ impl ClipForgeApp {
                 self.request_seek(true);
             }
             TransportAction::Capture => self.capture_frame(),
+            TransportAction::Seek(target) => {
+                self.pause_transport();
+                self.project
+                    .set_playhead(target.clamp(cf_core::Time::ZERO, self.duration()));
+                self.reset_audio();
+                self.follow_playhead = true;
+                self.request_seek(true);
+            }
         }
     }
 
@@ -2821,8 +2919,12 @@ fn real_output_stem(
         .unwrap_or_else(|| std::path::PathBuf::from("output.mp4"))
 }
 
-/// `clip.mp4` next to the source becomes `clip-edited.mp4`.
-fn default_export_path(source: &std::path::Path) -> PathBuf {
+/// `clip.mp4` becomes `clip-edited.mp4` inside `preferred_dir` (when provided)
+/// or next to the source video otherwise.
+fn default_export_path(
+    source: &std::path::Path,
+    preferred_dir: Option<&std::path::Path>,
+) -> PathBuf {
     let stem = source
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -2833,8 +2935,8 @@ fn default_export_path(source: &std::path::Path) -> PathBuf {
         .unwrap_or_else(|| "mp4".to_owned());
 
     let name = format!("{stem}-edited.{ext}");
-    source
-        .parent()
+    preferred_dir
+        .or_else(|| source.parent())
         .map(|parent| parent.join(&name))
         .unwrap_or_else(|| PathBuf::from(name))
 }
@@ -2929,6 +3031,73 @@ mod project_tests {
         app.handle_transport(TransportAction::MuteToggle);
         assert_eq!(app.prefs.preview_volume(), 0.375);
         assert!(!app.prefs.preview_muted);
+    }
+
+    #[test]
+    fn transport_seek_moves_and_clamps_playhead() {
+        use cf_core::Time;
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        add_video(&mut app, "test.mp4");
+        let dur = app.duration();
+        assert!(dur > Time(1_000_000));
+
+        app.follow_playhead = false;
+        app.handle_transport(TransportAction::Seek(Time(2_500_000)));
+        assert_eq!(app.project.playhead, Time(2_500_000));
+        assert!(app.follow_playhead);
+
+        app.handle_transport(TransportAction::Seek(Time(-500_000)));
+        assert_eq!(app.project.playhead, Time::ZERO);
+
+        app.handle_transport(TransportAction::Seek(dur.saturating_add(Time(10_000_000))));
+        assert_eq!(app.project.playhead, dur);
+    }
+
+    #[test]
+    fn export_remembers_last_dir_by_default_and_switches_on_toggle() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let src_path = src_dir.path().join("Melos.mp4");
+
+        let ctx = Context::default();
+        let mut prefs = Preferences::default();
+        assert!(prefs.remember_export_dir);
+        prefs.last_export_dir = Some(out_dir.path().to_path_buf());
+
+        let mut app = ClipForgeApp::with_context(&ctx, prefs);
+        add_video(&mut app, src_path.to_str().unwrap());
+
+        app.open_export();
+        assert_eq!(
+            app.export_output,
+            Some(out_dir.path().join("Melos-edited.mp4"))
+        );
+
+        // Switching the container keeps the remembered directory.
+        let mkv = out_dir.path().join("Melos-edited.mkv");
+        app.set_export_output(mkv.clone());
+
+        // Turning off memory returns the default output to the source folder
+        // while keeping the chosen file name and extension.
+        assert!(app.apply_remember_export_dir(false));
+        assert_eq!(
+            app.export_output,
+            Some(src_dir.path().join("Melos-edited.mkv"))
+        );
+
+        // Turning it back on moves the file name back to the remembered folder.
+        assert!(app.apply_remember_export_dir(true));
+        assert_eq!(app.export_output, Some(mkv));
+
+        // Non-existent remembered directory gracefully falls back to source dir.
+        app.export_output = None;
+        app.prefs.last_export_dir = Some(out_dir.path().join("does-not-exist"));
+        app.open_export();
+        assert_eq!(
+            app.export_output,
+            Some(src_dir.path().join("Melos-edited.mp4"))
+        );
     }
 
     #[test]

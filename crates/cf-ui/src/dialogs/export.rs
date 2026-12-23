@@ -8,7 +8,9 @@
 use super::layout::{card, field_style, header, modal, row_divider, simple_row};
 use crate::i18n::tr;
 use crate::theme::{Metrics, Palette};
-use crate::widgets::controls::{primary_button, section_label, segmented, subtle_button};
+use crate::widgets::controls::{
+    primary_button, section_label, segmented, subtle_button, toggle_switch,
+};
 use cf_core::media::export::{
     format_drift, CompatReport, EncoderSpeed, ExportBlocker, ExportMode, LosslessPlan, PrecisePlan,
 };
@@ -33,6 +35,8 @@ pub enum ExportAction {
     SetContainer(crate::dialogs::export::ContainerChoice),
     /// The user picked how much effort the encoder spends per frame.
     SetSpeed(EncoderSpeed),
+    /// Toggle remembering the last export directory as the default.
+    SetRememberExportDir(bool),
 }
 
 /// Container picked from the extension buttons under the path field.
@@ -85,6 +89,8 @@ pub struct ExportDialogState<'a> {
     /// Editable text for the output path. Separate from `output` because the
     /// user can type an invalid path; the app re-parses it after editing.
     pub output_text: &'a mut String,
+    /// Whether future exports default to the last exported directory.
+    pub remember_export_dir: bool,
     /// Present while a job runs.
     pub running: Option<RunningState>,
     /// Set after a failure so the dialog can show why.
@@ -182,19 +188,34 @@ fn setup_body(
                 }
             }
         });
+        row_divider(ui, p);
+        toggle_row(
+            ui,
+            p,
+            &tr("export.remember_dir"),
+            &tr(if state.remember_export_dir {
+                "export.remember_dir_on"
+            } else {
+                "export.remember_dir_off"
+            }),
+            state.remember_export_dir,
+            |next| *action = ExportAction::SetRememberExportDir(next),
+        );
     });
 
     ui.add_space(10.0);
     section_label(ui, p, &tr("export.mode"));
     card(ui, p, |ui| {
-        let mut mode = state.mode;
-        let modes = ExportMode::ALL.map(|m| (m, tr(m.i18n_key())));
-        if segmented(ui, p, &mut mode, &modes) {
-            *action = ExportAction::SetMode(mode);
-        }
-        ui.add_space(7.0);
+        simple_row(ui, p, &tr("export.mode"), |ui| {
+            let mut mode = state.mode;
+            let modes = ExportMode::ALL.map(|m| (m, tr(m.i18n_key())));
+            if segmented(ui, p, &mut mode, &modes) {
+                *action = ExportAction::SetMode(mode);
+            }
+        });
+        ui.add_space(6.0);
         ui.label(
-            RichText::new(tr(mode.hint_key()))
+            RichText::new(tr(state.mode.hint_key()))
                 .size(11.5)
                 .color(p.text_muted),
         );
@@ -207,7 +228,7 @@ fn setup_body(
                     *action = ExportAction::SetSpeed(speed);
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.label(
                 RichText::new(tr(plan.settings.speed.hint_key()))
                     .size(11.5)
@@ -342,21 +363,98 @@ fn setup_body(
     }
 }
 
-fn summary(ui: &mut Ui, p: &Palette, title: &str, fields: &[(&'static str, String)]) {
+fn toggle_row(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    hint: &str,
+    current: bool,
+    on_change: impl FnOnce(bool),
+) {
+    let full = ui.available_width();
+    let left_w = (full - 56.0).max(160.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let left = ui.allocate_ui_with_layout(
+            egui::vec2(left_w, 0.0),
+            egui::Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width(left_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(title).size(13.5).color(p.text_primary));
+                ui.add(egui::Label::new(RichText::new(hint).size(11.5).color(p.text_muted)).wrap());
+            },
+        );
+        let height = left.response.rect.height().max(Metrics::CONTROL_HEIGHT);
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), height),
+            egui::Layout::right_to_left(Align::Center),
+            |ui| {
+                let mut value = current;
+                if toggle_switch(ui, p, &mut value) {
+                    on_change(value);
+                }
+            },
+        );
+    });
+}
+
+fn summary_card(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    fields: &[(&'static str, String)],
+    note: Option<(&str, Option<String>)>,
+) {
     section_label(ui, p, title);
     card(ui, p, |ui| {
         ui.columns(fields.len(), |cols| {
             for (col, (key, value)) in cols.iter_mut().zip(fields) {
                 col.label(RichText::new(tr(key)).size(11.5).color(p.text_muted));
                 col.add_space(4.0);
-                col.label(RichText::new(value).size(13.5).color(p.text_primary));
+                col.label(
+                    RichText::new(value)
+                        .size(13.0)
+                        .monospace()
+                        .color(p.text_primary),
+                );
             }
         });
+        if let Some((headline, detail)) = note {
+            row_divider(ui, p);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(7.0, 14.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 3.0, p.warning);
+                ui.label(RichText::new(headline).size(12.0).strong().color(p.warning));
+                if let Some(detail) = detail {
+                    ui.label(
+                        RichText::new(detail)
+                            .size(11.5)
+                            .monospace()
+                            .color(p.text_secondary),
+                    );
+                }
+            });
+        }
     });
 }
 
 fn plan_body(ui: &mut Ui, p: &Palette, plan: &LosslessPlan) {
-    summary(
+    let drifted = plan.start_drift.micros() != 0 || plan.end_drift.micros() != 0;
+    let drift_headline = tr("export.drift_warning");
+    let drift_detail = drifted.then(|| {
+        format!(
+            "{} {}   {} {}",
+            tr("export.drift_in"),
+            format_drift(plan.start_drift),
+            tr("export.drift_out"),
+            format_drift(plan.end_drift),
+        )
+    });
+    summary_card(
         ui,
         p,
         &tr("export.cut_points"),
@@ -365,41 +463,14 @@ fn plan_body(ui: &mut Ui, p: &Palette, plan: &LosslessPlan) {
             ("export.real_out", plan.real_end.to_string()),
             ("export.real_duration", plan.real_duration.to_string()),
         ],
+        drifted.then_some((drift_headline.as_str(), drift_detail)),
     );
-    let drifted = plan.start_drift.micros() != 0 || plan.end_drift.micros() != 0;
-    if drifted {
-        ui.add_space(8.0);
-        Frame::new()
-            .fill(p.bg_sunken)
-            .stroke(Stroke::new(1.0, p.warning.gamma_multiply(0.7)))
-            .corner_radius(Metrics::RADIUS_MD_C)
-            .inner_margin(Margin::symmetric(16, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(tr("export.drift_warning"))
-                        .size(12.0)
-                        .strong()
-                        .color(p.warning),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "{} {}   {} {}",
-                        tr("export.drift_in"),
-                        format_drift(plan.start_drift),
-                        tr("export.drift_out"),
-                        format_drift(plan.end_drift),
-                    ))
-                    .size(11.5)
-                    .monospace()
-                    .color(p.text_secondary),
-                );
-            });
-    }
 }
 
 fn precise_body(ui: &mut Ui, p: &Palette, plan: &PrecisePlan) {
-    summary(
+    let has_gaps = plan.pieces.iter().any(|piece| piece.is_gap());
+    let gaps_headline = tr("export.gaps_filled");
+    summary_card(
         ui,
         p,
         &tr("export.precise_summary"),
@@ -415,24 +486,8 @@ fn precise_body(ui: &mut Ui, p: &Palette, plan: &PrecisePlan) {
             ),
             ("export.segments", plan.pieces.len().to_string()),
         ],
+        has_gaps.then_some((gaps_headline.as_str(), None)),
     );
-
-    if plan.pieces.iter().any(|piece| piece.is_gap()) {
-        ui.add_space(6.0);
-        Frame::new()
-            .fill(p.bg_sunken)
-            .stroke(Stroke::new(1.0, p.warning.gamma_multiply(0.7)))
-            .corner_radius(Metrics::RADIUS_MD_C)
-            .inner_margin(Margin::symmetric(16, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(tr("export.gaps_filled"))
-                        .size(11.5)
-                        .color(p.warning),
-                );
-            });
-    }
 }
 
 fn trim_fps(fps: f64) -> String {

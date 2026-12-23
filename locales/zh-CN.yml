@@ -24,6 +24,9 @@ preview:
   empty: 尚未导入视频
   hint: 将视频拖到这里，或点击“导入视频”。
 
+transport:
+  timecode_hint: "点击输入时间并跳转（如 01:23.500）"
+
 timeline:
   title: 时间线
   empty: 时间线为空
@@ -165,6 +168,9 @@ export:
   title: 导出
   output: 输出文件
   container: 容器
+  remember_dir: 记忆上次导出位置
+  remember_dir_on: 下次导出默认保存到上次选择的目录
+  remember_dir_off: 下次导出默认保存到源文件所在目录
   no_output: 尚未选择输出文件
   browse: 浏览…
   mode: 模式
