@@ -8,7 +8,7 @@
   <a href="https://github.com/TonySen1/clipforge/releases"><img src="https://img.shields.io/github/downloads/TonySen1/clipforge/total?style=flat&cacheSeconds=1800&label=Downloads&color=cfffcf&labelColor=15181e" alt="Downloads"></a>
 </p>
 
-<p align="center">拖入视频，即刻无损剪切。用 Rust + egui 写的 Windows 桌面视频剪辑工具。</p>
+<p align="center">一款轻量化、小而美的桌面视频剪辑工具。</p>
 
 ![ClipForge 空项目与视频导入界面](assets/clipforge.png)
 
