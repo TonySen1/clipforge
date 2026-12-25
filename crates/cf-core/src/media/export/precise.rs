@@ -312,6 +312,19 @@ pub struct SmartCutPlan {
 }
 
 impl SmartCutPlan {
+    pub fn check_encoders(&self, install: &FfmpegInstall) -> Result<(), &'static str> {
+        let enc = &install.version.encoders;
+        for piece in self.pieces.iter().filter(|p| p.encode) {
+            let codec = self.source(piece.source_id).ok_or("smart.range")?.codec;
+            match codec {
+                VideoCodecChoice::H264 if enc.libx264 => {}
+                VideoCodecChoice::H265 if enc.libx265 => {}
+                _ => return Err("smart.encoder"),
+            }
+        }
+        Ok(())
+    }
+
     pub fn source(&self, id: crate::SourceId) -> Option<&SmartSource> {
         self.sources.iter().find(|source| source.id == id)
     }
@@ -329,44 +342,63 @@ pub fn plan_smart_cut(
     end: Time,
     settings: &PreciseSettings,
 ) -> Option<SmartCutPlan> {
-    let pieces = super::timeline_pieces(project, start, end).ok()?;
+    analyze_smart_cut(project, start, end, settings).ok()
+}
+
+/// Returns the same plan the worker will execute, or a localized reason key.
+pub fn analyze_smart_cut(
+    project: &Project,
+    start: Time,
+    end: Time,
+    settings: &PreciseSettings,
+) -> Result<SmartCutPlan, &'static str> {
+    if settings.codec == VideoCodecChoice::Vp9 {
+        return Err("smart.webm");
+    }
+    let pieces = super::timeline_pieces(project, start, end).map_err(|_| "smart.range")?;
     if pieces.is_empty() || super::has_gaps(&pieces) {
-        return None;
+        return Err("smart.gaps");
     }
 
     let mut smart_sources: Vec<SmartSource> = Vec::new();
     let mut reference: Option<(u32, u32, crate::FrameRate)> = None;
 
     for segment in super::only_segments(&pieces) {
-        let source = project.source(segment.source_id)?;
+        let source = project.source(segment.source_id).ok_or("smart.range")?;
         let info = &source.info;
         if info.video.rotation.rem_euclid(360) != 0 {
-            return None;
+            return Err("smart.rotation");
         }
         if info.video.pix_fmt.as_deref() != Some("yuv420p") {
-            return None;
+            return Err("smart.pixel");
         }
         // Pieces are cut at packet boundaries, so a source whose frames are not
         // stored in presentation order leaves frames pending at every cut: the
         // join then loses or repeats a few frames and the picture jumps. Only
         // reorder-free streams can be cut and re-joined frame-exactly.
         if info.video.has_b_frames > 0 {
-            return None;
+            return Err("smart.bframes");
         }
         let codec = match info.video.codec.as_str() {
             "h264" => VideoCodecChoice::H264,
             "hevc" | "h265" => VideoCodecChoice::H265,
-            _ => return None,
+            _ => return Err("smart.codec"),
         };
+        if smart_sources
+            .first()
+            .is_some_and(|first| first.codec != codec)
+        {
+            return Err("smart.mixed");
+        }
         if source.keyframes.is_degraded() {
-            return None;
+            return Err("smart.index");
         }
         let (width, height) = info.display_size();
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
-            return None;
+            return Err("smart.size");
         }
         if info.video.frame_rate.fps() <= 0.0 {
-            return None;
+            return Err("smart.rate");
         }
 
         // Concatenating copied pieces only works when every source shares the
@@ -375,20 +407,20 @@ pub fn plan_smart_cut(
             None => reference = Some((width, height, info.video.frame_rate)),
             Some((w, h, rate)) => {
                 if (w, h, rate) != (width, height, info.video.frame_rate) {
-                    return None;
+                    return Err("smart.mixed");
                 }
             }
         }
 
         // A user-forced size or rate would need real resampling.
         if settings.size.is_some_and(|size| size != (width, height)) {
-            return None;
+            return Err("smart.size");
         }
         if settings
             .frame_rate
             .is_some_and(|rate| rate != info.video.frame_rate)
         {
-            return None;
+            return Err("smart.rate");
         }
 
         if !smart_sources.iter().any(|item| item.id == source.id) {
@@ -406,28 +438,23 @@ pub fn plan_smart_cut(
     let mut copied = Time::ZERO;
 
     for segment in super::only_segments(&pieces) {
-        let source = project.source(segment.source_id)?;
+        let source = project.source(segment.source_id).ok_or("smart.range")?;
         let keyframes = source.keyframes.as_slice();
         if keyframes.is_empty() {
-            return None;
+            return Err("smart.index");
         }
         let frame = source.info.video.frame_rate.frame_duration();
         let half_frame = Time(frame.micros() / 2);
 
-        let start_is_key = keyframes
-            .iter()
-            .copied()
-            .find(|key| *key <= segment.source_in)
+        let start_is_key = source
+            .keyframes
+            .before_or_at(segment.source_in)
             .is_some_and(|key| segment.source_in.saturating_sub(key) <= half_frame);
 
         let copy_start = if start_is_key {
             segment.source_in
         } else {
-            match keyframes
-                .iter()
-                .copied()
-                .find(|key| *key >= segment.source_in)
-            {
+            match source.keyframes.at_or_after(segment.source_in) {
                 Some(key) if key < segment.source_out => key,
                 _ => {
                     // The whole segment sits inside one GOP.
@@ -442,21 +469,16 @@ pub fn plan_smart_cut(
             }
         };
 
-        let end_is_key = keyframes
-            .iter()
-            .copied()
-            .find(|key| *key <= segment.source_out)
-            .is_some_and(|key| segment.source_out.saturating_sub(key) <= half_frame);
+        let end_is_key = segment.source_out == source.info.duration
+            || source
+                .keyframes
+                .before_or_at(segment.source_out)
+                .is_some_and(|key| segment.source_out.saturating_sub(key) <= half_frame);
 
         let copy_end = if end_is_key {
             segment.source_out
         } else {
-            match keyframes
-                .iter()
-                .copied()
-                .rev()
-                .find(|key| *key <= segment.source_out)
-            {
+            match source.keyframes.before_or_at(segment.source_out) {
                 Some(key) if key > copy_start => key,
                 _ => {
                     push_encode(
@@ -496,10 +518,10 @@ pub fn plan_smart_cut(
     }
 
     if smart_pieces.is_empty() || copied < Time::from_secs(2.0) {
-        return None;
+        return Err("smart.short");
     }
 
-    Some(SmartCutPlan {
+    Ok(SmartCutPlan {
         pieces: smart_pieces,
         sources: smart_sources,
         copied,
@@ -1099,6 +1121,22 @@ mod tests {
         assert_eq!(plan.pieces[2].source_in, Time::from_secs(6.0));
         assert_eq!(plan.pieces[2].source_out, Time::from_secs(7.0));
         assert_eq!(plan.copied, Time::from_secs(4.0));
+        let whole = analyze_smart_cut(
+            &project,
+            Time::ZERO,
+            Time::from_secs(10.),
+            &PreciseSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(whole.copied, whole.duration);
+        let webm = PreciseSettings {
+            codec: VideoCodecChoice::Vp9,
+            ..Default::default()
+        };
+        assert_eq!(
+            analyze_smart_cut(&project, Time::ZERO, whole.duration, &webm),
+            Err("smart.webm")
+        );
         let _ = clip_id;
     }
 
@@ -1126,6 +1164,15 @@ mod tests {
         source.id = id;
         project.add_source(source);
 
+        assert_eq!(
+            analyze_smart_cut(
+                &project,
+                Time::from_secs(1.),
+                Time::from_secs(7.),
+                &PreciseSettings::default()
+            ),
+            Err("smart.bframes")
+        );
         assert!(plan_smart_cut(
             &project,
             Time::from_secs(1.0),

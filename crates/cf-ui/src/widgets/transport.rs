@@ -18,6 +18,7 @@ pub enum TransportAction {
     MuteToggle,
     /// Save the frame under the playhead as an image.
     Capture,
+    CoverFrame,
     /// Volume changed in 0.0..=1.0.
     Volume(f32),
     /// Jump the playhead to the given timeline position.
@@ -432,6 +433,15 @@ pub fn transport(
             draw_glyph(painter, icon_rect, glyph, fg);
         }
 
+        if enabled && glyph == Glyph::Capture {
+            hit.context_menu(|ui| {
+                if ui.button(tr("cover.frame")).clicked() {
+                    action = Some(TransportAction::CoverFrame);
+                    ui.close();
+                }
+            });
+            hit.clone().on_hover_text(tr("cover.tip"));
+        }
         if enabled && hit.clicked() {
             action = Some(kind);
         }

@@ -176,8 +176,8 @@ export:
   mode: 模式
   mode_lossless: 无损（流复制）
   mode_lossless_hint: 音视频数据原样复制，容器与编码与源文件完全一致。
-  mode_precise: 精确（重新编码）
-  mode_precise_hint: 重新编码整条时间线，剪切点精确落在你放置的位置，空隙填充为黑帧与静音。代价是画质损失和耗时。
+  mode_precise: 精确（逐帧）
+  mode_precise_hint: 精确到帧。智能剪切仅重编码剪切点附近的画面，空隙会填充为黑帧与静音。
   precise_summary: 输出
   segments: 片段数
   speed_label: 编码速度
@@ -205,6 +205,7 @@ export:
   cancel: 取消
   cancelling: 正在取消…
   exporting: 正在导出…
+  elapsed: 已用时
   failed: 导出失败
   details: FFmpeg 输出
   blocker:
@@ -242,3 +243,43 @@ quality:
   third: 三分之一分辨率
   half: 二分之一分辨率
   full: 完整分辨率
+
+smart:
+  title: "智能剪切"
+  copy: "预计复制"
+  encode: "重编码"
+  audio: "音频单独编码"
+  off: "已关闭，将重新编码全部视频。"
+  fallback: "，将完整重编码。"
+  range: "无法分析当前范围"
+  gaps: "时间线含空隙"
+  rotation: "素材带有旋转信息"
+  pixel: "仅支持 8 位 YUV420P"
+  bframes: "素材含 B 帧"
+  codec: "仅支持 H.264 和 HEVC"
+  mixed: "素材的编码、尺寸或帧率不一致"
+  index: "关键帧索引尚未就绪或不完整"
+  size: "尺寸不兼容或需要缩放"
+  rate: "帧率无效或需要转换"
+  short: "可复制的画面不足 2 秒"
+  webm: "WebM 需要 VP9 编码"
+  encoder: "缺少匹配的边界编码器"
+
+stage:
+  smart: "正在复制视频、处理剪切边界和音频…"
+  encode: "正在重新编码…"
+  copy: "正在无损复制…"
+  join: "正在合并片段…"
+  cover: "正在写入 MP4 封面…"
+
+cover:
+  title: "设置封面"
+  edit: "编辑封面"
+  frame: "使用当前帧作为封面"
+  file: "选择本地图片…"
+  remove: "移除封面"
+  tip: "点击截图，右键设为封面"
+  failed: "无法生成封面"
+  busy: "正在准备封面，请稍候…"
+  embed: "将嵌入 MP4 封面。资源管理器的显示效果取决于系统。"
+  skip: "当前格式不会写入封面，请选择 MP4。"

@@ -7,7 +7,7 @@ use crate::export::{ExportEvent, ExportJob, ExportWorker, JobSource};
 use crate::import::{EngineInfo, ImportEvent, ImportWorker};
 use crate::preview::{PreviewRequest, PreviewWorker};
 use cf_core::media::export::{
-    check_compat, only_segments, plan_precise, plan_smart_cut, timeline_pieces, CompatReport,
+    analyze_smart_cut, check_compat, only_segments, plan_precise, timeline_pieces, CompatReport,
     EncoderSpeed, ExportMode, ExportRange, PreciseSettings,
 };
 use cf_core::media::preview::SeekMode;
@@ -192,6 +192,9 @@ pub struct ClipForgeApp {
     /// Paths written this session, so a second capture never reuses a name
     /// even before the filesystem reports the first one.
     captured_paths: Vec<PathBuf>,
+    cover: Option<(crate::cover::Attachment, TextureHandle)>,
+    cover_pending: Option<std::sync::mpsc::Receiver<Result<crate::cover::Snapshot, String>>>,
+    cover_removed: bool,
 
     // --- update check ---------------------------------------------------
     /// Receiver from the one-shot GitHub release check.
@@ -219,6 +222,9 @@ pub struct ClipForgeApp {
     /// "switch to precise" escape hatch in the dialog.
     export_compat: Option<CompatReport>,
     /// Plan for precise mode; recomputed with the mode.
+    original_cover: Option<crate::cover::Attachment>,
+    smart_enabled: bool,
+    smart_plan: Result<cf_core::media::export::SmartCutPlan, &'static str>,
     export_precise_plan: Option<cf_core::media::export::PrecisePlan>,
 }
 
@@ -258,6 +264,9 @@ impl ClipForgeApp {
             logo_dark,
             mark,
             captured_paths: Vec::new(),
+            cover: None,
+            cover_pending: None,
+            cover_removed: false,
             update_rx: None,
             update_due: Instant::now() + crate::update::STARTUP_DELAY,
             update_status: about::UpdateStatus::Idle,
@@ -323,6 +332,9 @@ impl ClipForgeApp {
             export_range: ExportRange::default(),
             export_speed: EncoderSpeed::default(),
             export_compat: None,
+            original_cover: None,
+            smart_enabled: true,
+            smart_plan: Err("smart.range"),
             export_precise_plan: None,
         }
     }
@@ -1143,6 +1155,8 @@ impl ClipForgeApp {
     fn refresh_export_plan(&mut self) {
         self.export_plan = None;
         self.export_precise_plan = None;
+        self.original_cover = None;
+        self.smart_plan = Err("smart.range");
         self.export_blocker = None;
         self.export_compat = None;
 
@@ -1165,6 +1179,11 @@ impl ClipForgeApp {
             return;
         }
 
+        self.original_cover = project.source(real[0].source_id).and_then(|s| {
+            s.info
+                .cover_index()
+                .map(|index| crate::cover::Attachment::Original(s.path().clone(), index))
+        });
         let output = self.export_output.clone().unwrap_or_else(|| {
             default_export_path(
                 &real_output_stem(&project, &real),
@@ -1189,6 +1208,13 @@ impl ClipForgeApp {
                 settings.speed = self.export_speed;
                 let plan = plan_precise(&project, start, end, settings);
                 self.export_blocker = plan.blocker.clone();
+                self.smart_plan =
+                    analyze_smart_cut(&project, start, end, &plan.settings).and_then(|smart| {
+                        if let Some(engine) = &self.engine {
+                            smart.check_encoders(&engine.install)?;
+                        }
+                        Ok(smart)
+                    });
                 self.export_precise_plan = Some(plan);
             }
             ExportMode::Lossless => {
@@ -1447,12 +1473,11 @@ impl ClipForgeApp {
                 let label = self.export_label();
                 // Most precise exports of keyframe-rich material can copy the
                 // bulk and re-encode only the cut points.
-                let project = self.export_project();
-                let smart = self
-                    .export_range
-                    .resolve(&project)
-                    .ok()
-                    .and_then(|(start, end)| plan_smart_cut(&project, start, end, &plan.settings));
+                let smart = if self.smart_enabled {
+                    self.smart_plan.clone().ok()
+                } else {
+                    None
+                };
                 ExportJob::Precise {
                     label,
                     install,
@@ -1486,6 +1511,10 @@ impl ClipForgeApp {
                         label: self.export_label(),
                         install,
                         source: source.path().clone(),
+                        whole_mp4: segment.source_in == cf_core::Time::ZERO
+                            && segment.source_out == source.info.duration
+                            && cf_core::media::export::container_for(source.path()) == Some("mp4")
+                            && cf_core::media::export::container_for(&output) == Some("mp4"),
                         output,
                         plan,
                         has_audio: source.has_audio(),
@@ -1509,7 +1538,16 @@ impl ClipForgeApp {
         self.export_error = None;
         self.export_log = None;
         self.export_progress = RunningState::default();
-        self.export_running = Some(ExportWorker::start(job, ctx.clone()));
+        if self.cover_pending.is_some() {
+            self.export_error = Some(tr("cover.busy"));
+            return;
+        }
+        let cover = if cf_core::media::export::container_for(job.output()) == Some("mp4") {
+            self.export_cover()
+        } else {
+            None
+        };
+        self.export_running = Some(ExportWorker::start(job, cover, ctx.clone()));
     }
 
     /// One entry per source the current export touches.
@@ -1552,18 +1590,22 @@ impl ClipForgeApp {
 
     /// Drains export events into the dialog state.
     fn poll_export(&mut self) {
-        let Some(worker) = &self.export_running else {
+        let Some(worker) = &mut self.export_running else {
             return;
         };
 
         let drained = worker.drain();
 
+        if let Some(stage) = drained.stage {
+            self.export_progress.stage = Some(stage);
+        }
         if let Some((done, total, percent, speed)) = drained.progress {
             self.export_progress.done = done;
             self.export_progress.total = total;
             self.export_progress.percent = percent;
             self.export_progress.speed = speed;
         }
+        self.export_progress.elapsed = worker.elapsed();
         self.export_progress.cancelling = worker.is_cancelling();
 
         let Some(outcome) = drained.outcome else {
@@ -1588,7 +1630,7 @@ impl ClipForgeApp {
                 self.export_progress = RunningState::default();
                 self.notify(StatusMessage::ExportCancelled);
             }
-            ExportEvent::Progress { .. } => {}
+            ExportEvent::Progress { .. } | ExportEvent::Stage(_) => {}
         }
     }
 
@@ -1602,7 +1644,41 @@ impl ClipForgeApp {
             .as_ref()
             .map(|_| self.export_progress.clone());
 
+        let smart_hint = match &self.smart_plan {
+            Ok(plan) => format!(
+                "{} {} ({:.2}%)   ·   {} {}   ·   {}",
+                tr("smart.copy"),
+                plan.copied,
+                100.0 * plan.copied.as_secs_f64() / plan.duration.as_secs_f64(),
+                tr("smart.encode"),
+                plan.duration.saturating_sub(plan.copied),
+                tr("smart.audio")
+            ),
+            Err(key) => format!("{}{}", tr(key), tr("smart.fallback")),
+        };
+        let cover_hint = if self.cover_pending.is_some() {
+            Some(tr("cover.busy"))
+        } else if self.export_cover().is_some() {
+            Some(tr(
+                if self
+                    .export_output
+                    .as_deref()
+                    .and_then(cf_core::media::export::container_for)
+                    == Some("mp4")
+                {
+                    "cover.embed"
+                } else {
+                    "cover.skip"
+                },
+            ))
+        } else {
+            None
+        };
         let mut state = ExportDialogState {
+            smart: &mut self.smart_enabled,
+            smart_hint: &smart_hint,
+            cover_hint: cover_hint.as_deref(),
+            cover_busy: self.cover_pending.is_some(),
             output_text: &mut self.export_output_text,
             remember_export_dir: self.prefs.remember_export_dir,
             mode: self.export_mode,
@@ -1691,6 +1767,16 @@ impl ClipForgeApp {
 
         self.timeline_view = view;
         let input = TimelineInput {
+            cover: self.cover.as_ref().map(|(_, tex)| tex),
+            cover_busy: self.cover_pending.is_some(),
+            has_cover: self.cover.is_some()
+                || self.cover_pending.is_some()
+                || (!self.cover_removed
+                    && self
+                        .project
+                        .sources
+                        .iter()
+                        .any(|s| s.info.cover_index().is_some())),
             view: &view,
             project: &self.project,
             playhead: self.project.playhead,
@@ -1800,6 +1886,21 @@ impl ClipForgeApp {
                         drag.preview_at = at;
                         drag.snap = snap.is_snapped().then_some(snap);
                     }
+                }
+                TimelineAction::CoverFrame => self.cover_frame(),
+                TimelineAction::CoverFile => {
+                    self.pause_transport();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("JPEG / PNG", &["jpg", "jpeg", "png"])
+                        .pick_file()
+                    {
+                        self.prepare_cover(crate::cover::Input::File(path));
+                    }
+                }
+                TimelineAction::CoverRemove => {
+                    self.cover = None;
+                    self.cover_pending = None;
+                    self.cover_removed = true;
                 }
                 TimelineAction::Split => self.split_at_playhead(),
                 TimelineAction::Merge => self.merge_selected(),
@@ -2127,6 +2228,10 @@ impl ClipForgeApp {
     }
 
     fn reset_empty_project(&mut self, ctx: &Context) {
+        self.cover = None;
+        self.cover_pending = None;
+        self.cover_removed = false;
+        self.smart_enabled = true;
         // Keep source IDs monotonic for outstanding imports and thumbnails.
         self.selected_clip = None;
         self.history = History::default();
@@ -2341,6 +2446,7 @@ impl ClipForgeApp {
                 ));
                 self.request_seek(true);
             }
+            TransportAction::CoverFrame => self.cover_frame(),
             TransportAction::Capture => self.capture_frame(),
             TransportAction::Seek(target) => {
                 self.pause_transport();
@@ -2358,6 +2464,61 @@ impl ClipForgeApp {
     /// Synchronous: one FFmpeg call for a single frame takes a few hundred
     /// milliseconds even at 4K, and the alternative (a worker plus progress
     /// UI) is more machinery than a button that writes one file justifies.
+    fn cover_frame(&mut self) {
+        self.pause_transport();
+        let Some((id, time)) = self.media_at(self.project.playhead) else {
+            self.notify(StatusMessage::CaptureFailed(tr("status.capture_no_frame")));
+            return;
+        };
+        if let (Some(source), Some(engine)) = (self.project.source(id), &self.engine) {
+            self.prepare_cover(crate::cover::Input::Frame(
+                engine.install.clone(),
+                source.path().clone(),
+                source.info.clone(),
+                time,
+            ));
+        }
+    }
+
+    fn prepare_cover(&mut self, input: crate::cover::Input) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cover_pending = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::cover::prepare(input));
+        });
+    }
+
+    fn poll_cover(&mut self, ctx: &Context) {
+        let Some(rx) = &self.cover_pending else {
+            return;
+        };
+        match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            Ok(Ok(snapshot)) => {
+                let texture =
+                    ctx.load_texture("cover", snapshot.preview, egui::TextureOptions::LINEAR);
+                self.cover = Some((crate::cover::Attachment::Custom(snapshot.folder), texture));
+                self.cover_removed = false;
+            }
+            Ok(Err(err)) => self.notify(StatusMessage::CaptureFailed(err)),
+            Err(_) => self.notify(StatusMessage::CaptureFailed(tr("cover.failed"))),
+        }
+        self.cover_pending = None;
+    }
+
+    fn export_cover(&self) -> Option<crate::cover::Attachment> {
+        if self.cover_removed {
+            return None;
+        }
+        if let Some((cover, _)) = &self.cover {
+            return Some(cover.clone());
+        }
+        self.original_cover.clone()
+    }
+
     fn capture_frame(&mut self) {
         let Some((source_id, source_time)) = self.media_at(self.project.playhead) else {
             self.notify(StatusMessage::CaptureFailed(tr("status.capture_no_frame")));
@@ -2763,6 +2924,7 @@ impl eframe::App for ClipForgeApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_imports();
+        self.poll_cover(&ctx);
         // A scrub paints the nearest keyframe before anything else this frame;
         // the exact frame, when it lands, replaces it.
         if let Some((key, frame)) = self.samples.take() {
@@ -3001,6 +3163,33 @@ mod project_tests {
             cf_core::KeyframeIndex::new(vec![cf_core::Time::ZERO]),
         )));
         id
+    }
+
+    #[test]
+    fn cover_selection_and_smart_preflight_follow_the_project() {
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        let id = add_video(&mut app, "original.mp4");
+        let info = Arc::make_mut(&mut app.project.sources[0].info);
+        info.video.has_b_frames = 2;
+        info.extra_streams.push(cf_core::media::probe::ExtraStream {
+            index: 2,
+            codec_type: "video".into(),
+            codec: "mjpeg".into(),
+        });
+        app.export_mode = ExportMode::Precise;
+        app.refresh_export_plan();
+        assert!(app.smart_enabled);
+        assert_eq!(app.smart_plan, Err("smart.bframes"));
+        assert!(matches!(
+            app.export_cover(),
+            Some(crate::cover::Attachment::Original(_, 2))
+        ));
+        app.cover_removed = true;
+        assert!(app.export_cover().is_none());
+        app.remove_source(&ctx, id);
+        assert!(!app.cover_removed);
+        assert!(app.export_cover().is_none());
     }
 
     #[test]

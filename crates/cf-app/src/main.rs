@@ -4,6 +4,7 @@
 
 mod app;
 mod audio;
+mod cover;
 mod export;
 mod frame_cache;
 mod import;

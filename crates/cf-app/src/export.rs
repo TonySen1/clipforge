@@ -18,6 +18,7 @@
 //! 4. on success renames `.part` to the final path; on cancel or failure
 //!    deletes it.
 
+use crate::cover::Attachment;
 use cf_core::media::export::{
     build_lossless_command, build_precise_command, build_precise_command_for, cleanup_temp,
     container_for, finalize_output, temp_path, GraphStreams, LosslessPlan, PrecisePlan,
@@ -50,6 +51,7 @@ pub enum ExportJob {
         label: String,
         install: Arc<FfmpegInstall>,
         source: PathBuf,
+        whole_mp4: bool,
         output: PathBuf,
         plan: LosslessPlan,
         has_audio: bool,
@@ -97,6 +99,7 @@ impl ExportJob {
 /// Messages the worker posts back.
 #[derive(Debug)]
 pub enum ExportEvent {
+    Stage(&'static str),
     /// Periodic progress. `stage` texts are i18n keys.
     Progress {
         done: Time,
@@ -120,27 +123,46 @@ pub enum ExportEvent {
 pub struct ExportWorker {
     cancel: Arc<AtomicBool>,
     events: Receiver<ExportEvent>,
+    started_at: std::time::Instant,
     /// Set on cancel so the UI can distinguish "cancelling" from "idle".
     cancelling: bool,
+    separate_cover_pass: bool,
+    writing_cover: bool,
 }
 
 impl ExportWorker {
     /// Starts a job. Returns immediately; poll `drain` for progress.
-    pub fn start(job: ExportJob, ctx: egui::Context) -> Self {
+    pub fn start(job: ExportJob, cover: Option<Attachment>, ctx: egui::Context) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
+        let separate_cover_pass = cover.is_some()
+            && !matches!(
+                &job,
+                ExportJob::LosslessSingle {
+                    whole_mp4: true,
+                    ..
+                }
+            );
         let cancel_flag = cancel.clone();
         let (tx, events) = mpsc::channel();
 
         std::thread::Builder::new()
             .name("clipforge-export".to_owned())
-            .spawn(move || run_job(job, cancel_flag, tx, ctx))
+            .spawn(move || run_job(job, cover, cancel_flag, tx, ctx))
             .expect("spawning the export worker");
 
         Self {
             cancel,
             events,
+            started_at: std::time::Instant::now(),
             cancelling: false,
+            separate_cover_pass,
+            writing_cover: false,
         }
+    }
+
+    /// Wall-clock time elapsed since the export started.
+    pub fn elapsed(&self) -> std::time::Duration {
+        self.started_at.elapsed()
     }
 
     /// Asks the child process to stop.
@@ -154,7 +176,8 @@ impl ExportWorker {
     }
 
     /// Drains events, keeping the newest progress update.
-    pub fn drain(&self) -> ExportDrained {
+    pub fn drain(&mut self) -> ExportDrained {
+        let mut stage = None;
         let mut newest_progress = None;
         let mut outcome = None;
 
@@ -166,7 +189,18 @@ impl ExportWorker {
                     percent,
                     speed,
                 }) => {
+                    let percent = if !self.separate_cover_pass {
+                        percent
+                    } else if self.writing_cover {
+                        90.0 + percent * 0.1
+                    } else {
+                        percent * 0.9
+                    };
                     newest_progress = Some((done, total, percent, speed));
+                }
+                Ok(ExportEvent::Stage(key)) => {
+                    self.writing_cover = key == "stage.cover";
+                    stage = Some(key);
                 }
                 Ok(other) => outcome = Some(other),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
@@ -174,6 +208,7 @@ impl ExportWorker {
         }
 
         ExportDrained {
+            stage,
             progress: newest_progress,
             outcome,
         }
@@ -181,12 +216,14 @@ impl ExportWorker {
 }
 
 pub struct ExportDrained {
+    pub stage: Option<&'static str>,
     pub progress: Option<(Time, Time, f32, Option<u32>)>,
     pub outcome: Option<ExportEvent>,
 }
 
 fn run_job(
     job: ExportJob,
+    cover: Option<Attachment>,
     cancel: Arc<AtomicBool>,
     events: Sender<ExportEvent>,
     ctx: egui::Context,
@@ -211,7 +248,39 @@ fn run_job(
 
     log::info!("export start: {} => {}", job.label(), output.display());
 
+    let engine = match &job {
+        ExportJob::LosslessSingle { install, .. }
+        | ExportJob::LosslessConcat { install, .. }
+        | ExportJob::Precise { install, .. } => install.clone(),
+    };
+    let duration = match &job {
+        ExportJob::LosslessSingle { plan, .. } => plan.real_duration,
+        ExportJob::LosslessConcat { total, .. } => *total,
+        ExportJob::Precise { plan, .. } => plan.duration,
+    };
+    let mut cover = cover;
+    let stage = match &job {
+        ExportJob::LosslessSingle {
+            whole_mp4: true, ..
+        } if cover.is_some() => "stage.cover",
+        ExportJob::Precise { smart: Some(_), .. } => "stage.smart",
+        ExportJob::Precise { .. } => "stage.encode",
+        _ => "stage.copy",
+    };
+    let _ = events.send(ExportEvent::Stage(stage));
+    ctx.request_repaint();
     let result = match job {
+        ExportJob::LosslessSingle {
+            source,
+            whole_mp4: true,
+            plan,
+            ..
+        } => {
+            // A cover-only edit must not seek, truncate, or transcode the original streams.
+            let attachment = cover.take();
+            let cmd = cover_command(&engine, &source, attachment.as_ref(), &temp);
+            run_ffmpeg_with_offset(cmd, plan.real_duration, Time::ZERO, &cancel, &events, &ctx)
+        }
         ExportJob::LosslessSingle {
             install,
             source,
@@ -249,8 +318,37 @@ fn run_job(
         ),
     };
 
+    // Keep both temporary files on the destination volume. Only publish a complete MP4.
+    let mut final_path = temp.clone();
+    let mut staging = None;
+    let mut result = result;
+    if let (JobResult::Succeeded { .. }, Some(attachment)) = (&result, cover) {
+        match tempfile::Builder::new()
+            .prefix(".cf-cover-")
+            .tempdir_in(output.parent().unwrap_or(Path::new(".")))
+        {
+            Ok(dir) => {
+                let _ = events.send(ExportEvent::Stage("stage.cover"));
+                ctx.request_repaint();
+                final_path = dir.path().join("out.mp4");
+                staging = Some(dir);
+                let cmd = cover_command(&engine, &temp, Some(&attachment), &final_path);
+                result = run_ffmpeg_span(cmd, duration, (0.0, 100.0), &cancel, &events, &ctx);
+                cleanup_temp(&temp);
+            }
+            Err(e) => {
+                result = JobResult::Failed {
+                    detail: e.to_string(),
+                    log_tail: String::new(),
+                }
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        result = JobResult::Cancelled;
+    }
     match result {
-        JobResult::Succeeded { log_tail } => match finalize_output(&temp, &output) {
+        JobResult::Succeeded { log_tail } => match finalize_output(&final_path, &output) {
             Ok(()) => {
                 let _ = events.send(ExportEvent::Succeeded { output, log_tail });
             }
@@ -272,7 +370,59 @@ fn run_job(
         }
     }
 
+    drop(staging);
     ctx.request_repaint();
+}
+
+fn cover_command(
+    install: &FfmpegInstall,
+    video: &Path,
+    cover: Option<&Attachment>,
+    output: &Path,
+) -> Command {
+    let mut cmd = hidden_command(&install.ffmpeg);
+    cmd.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(video);
+    let map = match cover {
+        Some(Attachment::Custom(dir)) => {
+            cmd.arg("-i").arg(dir.path().join("cover.jpg"));
+            Some("1:0".to_owned())
+        }
+        Some(Attachment::Original(path, index)) => {
+            if path == video {
+                Some(format!("0:{index}"))
+            } else {
+                cmd.arg("-i").arg(path);
+                Some(format!("1:{index}"))
+            }
+        }
+        None => None,
+    };
+    cmd.args([
+        "-map", "0:V:0", "-map", "0:a?", "-map", "0:s?", "-map", "0:d?",
+    ]);
+    if let Some(spec) = map {
+        cmd.args(["-map", &spec, "-disposition:v:1", "attached_pic"]);
+    }
+    cmd.args([
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-movflags",
+        "+faststart",
+        "-map_metadata",
+        "0",
+        "-map_chapters",
+        "0",
+        "-c",
+        "copy",
+        "-f",
+        "mp4",
+    ])
+    .arg(output)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    cmd
 }
 
 enum JobResult {
@@ -413,6 +563,7 @@ fn run_lossless_concat(
         };
     }
 
+    let _ = events.send(ExportEvent::Stage("stage.join"));
     // Final join: one more stream copy over the intermediates.
     let mut cmd = hidden_command(&install.ffmpeg);
     cmd.args([
@@ -807,11 +958,7 @@ fn run_precise_smart_inner(
             // what the plan promised. `-t` rounds to the container and made
             // every join lose or repeat a few frames.
             let frames = match smart.source(piece.source_id) {
-                Some(info) => {
-                    let rate = info.frame_rate;
-                    let frame = rate.frame_duration().micros().max(1);
-                    (duration.micros() + frame / 2) / frame
-                }
+                Some(info) => info.frame_rate.frame_at(duration),
                 None => 0,
             };
             build_copy_piece_command(install, &source_path, piece.source_in, frames, &piece_path)
@@ -1040,6 +1187,7 @@ fn run_parallel_batch(
         .map(|meta| meta.len() > 0)
         .unwrap_or(false);
 
+    let _ = events.send(ExportEvent::Stage("stage.join"));
     let _ = events.send(ExportEvent::Progress {
         done: plan.duration,
         total: plan.duration,
@@ -1454,6 +1602,183 @@ mod tests {
             end_drift: Time::ZERO,
             real_duration: Time::from_secs(seconds),
             blocker: None,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and libx264"]
+    fn mp4_cover_and_smart_cut_roundtrip() {
+        use cf_core::{
+            media::{
+                discover,
+                export::{analyze_smart_cut, plan_precise},
+                keyframes, probe,
+            },
+            MediaSource, Project,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let dir = std::env::var_os("CF_SAMPLE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| temp.path().to_owned());
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = temp.path().join("input.mp4");
+        let (engine, _) = discover(None).unwrap();
+        let engine = Arc::new(engine);
+        assert!(hidden_command(&engine.ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                // The marker moves two pixels per frame, including across both joins.
+                "color=blue:s=640x360:r=25:d=8[bg];color=white:s=32x32:r=25:d=8[mark];[bg][mark]overlay=x=2*n:y=160",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=8",
+                "-c:v",
+                "libx264",
+                "-g",
+                "50",
+                "-bf",
+                "0",
+                "-c:a",
+                "aac"
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        let picture = temp.path().join("red.png");
+        image::RgbImage::from_fn(640, 360, |x, y| {
+            image::Rgb(
+                if (x as i32 - 320).pow(2) + (y as i32 - 180).pow(2) < 11000 {
+                    [255, 235, 0]
+                } else {
+                    [230, 10, 10]
+                },
+            )
+        })
+        .save(&picture)
+        .unwrap();
+        let snapshot = crate::cover::prepare(crate::cover::Input::File(picture)).unwrap();
+        let cover = Attachment::Custom(snapshot.folder);
+        let mut project = Project::empty();
+        let id = project.alloc_source_id();
+        let info = probe::probe(&engine, &source).unwrap();
+        let index = keyframes::probe(&engine, &source).unwrap();
+        let clip = project.add_source(MediaSource::new(id, info, index));
+        let frame = crate::cover::prepare(crate::cover::Input::Frame(
+            engine.clone(),
+            source.clone(),
+            project.sources[0].info.clone(),
+            Time::from_secs(1.0),
+        ))
+        .unwrap();
+        assert!(frame.preview.pixels[0].b() > 200);
+        for (name, precise, attachment) in [
+            ("01-plain", false, None),
+            ("02-cover", false, Some(cover.clone())),
+            ("03-smart", true, Some(cover)),
+            ("04-frame", false, Some(Attachment::Custom(frame.folder))),
+            ("05-removed", false, None),
+            (
+                "06-preserved",
+                false,
+                Some(Attachment::Original(dir.join("02-cover.mp4"), 2)),
+            ),
+        ] {
+            let output = dir.join(format!("{name}.mp4"));
+            assert!(!output.exists());
+            let job = if precise {
+                let (start, end) = (Time::from_secs(1.), Time::from_secs(7.));
+                let settings = PreciseSettings::default();
+                let smart = analyze_smart_cut(&project, start, end, &settings).unwrap();
+                assert_eq!(smart.copied, Time::from_secs(4.));
+                ExportJob::Precise {
+                    label: name.into(),
+                    install: engine.clone(),
+                    sources: vec![JobSource {
+                        id,
+                        path: source.clone(),
+                        has_audio: true,
+                    }],
+                    output: output.clone(),
+                    plan: plan_precise(&project, start, end, settings),
+                    smart: Some(smart),
+                }
+            } else {
+                ExportJob::LosslessSingle {
+                    label: name.into(),
+                    install: engine.clone(),
+                    source: if name >= "04" {
+                        dir.join("02-cover.mp4")
+                    } else {
+                        source.clone()
+                    },
+                    output: output.clone(),
+                    whole_mp4: true,
+                    plan: cf_core::media::export::plan_lossless(
+                        project.clip(clip).unwrap().clip,
+                        &project.sources[0],
+                        &project.sources[0].keyframes,
+                        &output,
+                    ),
+                    has_audio: true,
+                }
+            };
+            let (tx, rx) = mpsc::channel();
+            run_job(
+                job,
+                attachment,
+                Arc::new(AtomicBool::new(false)),
+                tx,
+                egui::Context::default(),
+            );
+            let events = rx.try_iter().collect::<Vec<_>>();
+            assert!(
+                matches!(events.last(), Some(ExportEvent::Succeeded { .. })),
+                "{events:?}"
+            );
+            let info = probe::probe(&engine, &output).unwrap();
+            assert!(info.has_audio());
+            if precise {
+                let decoded = hidden_command(&engine.ffmpeg)
+                    .args(["-v", "error", "-i"])
+                    .arg(&output)
+                    .args([
+                        "-map",
+                        "0:V:0",
+                        "-vf",
+                        "crop=640:2:0:176,format=gray",
+                        "-fps_mode",
+                        "passthrough",
+                        "-f",
+                        "rawvideo",
+                        "-",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    decoded.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&decoded.stderr)
+                );
+                assert_eq!(decoded.stdout.len(), 150 * 1280);
+                for (i, row) in decoded.stdout.as_chunks::<1280>().0.iter().enumerate() {
+                    let x = row.iter().position(|&pixel| pixel > 180).unwrap();
+                    assert_eq!(x, 2 * (26 + i), "wrong source frame at output frame {i}");
+                }
+            }
+            assert_eq!(info.video.nb_frames, Some(if precise { 150 } else { 200 }));
+            assert_eq!(
+                info.extra_streams
+                    .iter()
+                    .filter(|s| s.codec == "mjpeg")
+                    .count(),
+                usize::from(!matches!(name, "01-plain" | "05-removed"))
+            );
         }
     }
 

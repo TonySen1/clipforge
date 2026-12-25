@@ -67,6 +67,16 @@ pub fn plan_lossless(
 
     let (real_start, real_end) = if keyframes.is_degraded() || keyframes.is_empty() {
         (requested_start, requested_end)
+    } else if keyframes.at_or_after(requested_end).is_none()
+        && requested_end <= source.info.duration
+    {
+        // EOF is a safe boundary. Snapping backwards here loses the final GOP.
+        (
+            keyframes
+                .before_or_at(requested_start)
+                .unwrap_or(Time::ZERO),
+            source.info.duration,
+        )
     } else if let Some((start, end)) = keyframes.snap_range(requested_start, requested_end) {
         (start, end)
     } else {
@@ -295,6 +305,17 @@ mod tests {
         assert_eq!(plan.end_drift, Time::from_secs(1.5));
         assert_eq!(plan.real_duration, Time::from_secs(4.0));
         assert!(plan.is_runnable());
+    }
+
+    #[test]
+    fn last_gop_runs_to_eof() {
+        let source = source(8.0);
+        let index = KeyframeIndex::new(vec![Time::ZERO, Time::from_secs(6.)]);
+        for (start, end) in [(0., 8.), (6.2, 7.5)] {
+            let plan = plan_lossless(&clip(start, end), &source, &index, Path::new("out.mp4"));
+            assert_eq!(plan.real_end, source.info.duration);
+            assert!(plan.real_start <= Time::from_secs(start));
+        }
     }
 
     #[test]

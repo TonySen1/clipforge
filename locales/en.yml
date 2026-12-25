@@ -176,8 +176,8 @@ export:
   mode: Mode
   mode_lossless: Lossless (stream copy)
   mode_lossless_hint: Audio and video are copied byte-for-byte; the container and codecs stay identical to the source.
-  mode_precise: Precise (re-encode)
-  mode_precise_hint: The timeline is re-encoded so cuts land exactly where you placed them and gaps become black plus silence. This costs quality and time.
+  mode_precise: Frame accurate
+  mode_precise_hint: Smart cut re-encodes only the edges when possible. Gaps become black frames and silence.
   precise_summary: Output
   segments: Segments
   speed_label: Encoder
@@ -205,6 +205,7 @@ export:
   cancel: Cancel
   cancelling: Cancelling…
   exporting: Exporting…
+  elapsed: Elapsed
   failed: Export failed
   details: FFmpeg output
   blocker:
@@ -242,3 +243,43 @@ quality:
   third: One third resolution
   half: Half resolution
   full: Full resolution
+
+smart:
+  title: "Smart cut"
+  copy: "Copy"
+  encode: "Encode"
+  audio: "Audio encoded separately"
+  off: "Off. All video will be re-encoded."
+  fallback: ". All video will be re-encoded."
+  range: "Range unavailable"
+  gaps: "Timeline contains gaps"
+  rotation: "Rotated video"
+  pixel: "Requires 8-bit YUV420P"
+  bframes: "Source contains B-frames"
+  codec: "Requires H.264 or HEVC"
+  mixed: "Different codecs, sizes or frame rates"
+  index: "Keyframe index missing or incomplete"
+  size: "Incompatible dimensions or scaling"
+  rate: "Invalid or changed frame rate"
+  short: "Less than 2 seconds can be copied"
+  webm: "WebM requires VP9"
+  encoder: "Matching encoder unavailable"
+
+stage:
+  smart: "Copying video and processing edges and audio…"
+  encode: "Encoding…"
+  copy: "Copying streams…"
+  join: "Joining segments…"
+  cover: "Embedding MP4 cover…"
+
+cover:
+  title: "Cover"
+  edit: "Cover"
+  frame: "Use current frame as cover"
+  file: "Choose image…"
+  remove: "Remove cover"
+  tip: "Click to capture, right-click for cover options"
+  failed: "Could not prepare cover"
+  busy: "Preparing cover, please wait…"
+  embed: "MP4 cover will be embedded. Explorer display depends on your system."
+  skip: "Cover will be omitted. Choose MP4 to include it."

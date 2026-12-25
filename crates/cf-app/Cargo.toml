@@ -23,7 +23,7 @@ egui = { workspace = true }
 serde_json = { workspace = true }
 dark-light = { workspace = true }
 rfd = { workspace = true }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png","jpeg"] }
 log = { workspace = true }
 env_logger = { workspace = true }
 cpal = "0.18"

@@ -78,6 +78,10 @@ impl ContainerChoice {
 
 /// Everything the dialog renders.
 pub struct ExportDialogState<'a> {
+    pub smart: &'a mut bool,
+    pub smart_hint: &'a str,
+    pub cover_hint: Option<&'a str>,
+    pub cover_busy: bool,
     pub mode: ExportMode,
     pub plan: Option<&'a LosslessPlan>,
     pub precise: Option<&'a PrecisePlan>,
@@ -105,7 +109,9 @@ pub struct RunningState {
     pub done: Time,
     pub total: Time,
     pub speed: Option<u32>,
+    pub elapsed: std::time::Duration,
     pub cancelling: bool,
+    pub stage: Option<&'static str>,
 }
 
 pub fn show(ctx: &Context, p: &Palette, state: &mut ExportDialogState<'_>) -> ExportAction {
@@ -234,6 +240,19 @@ fn setup_body(
                     .size(11.5)
                     .color(p.text_muted),
             );
+            row_divider(ui, p);
+            let hint = if *state.smart {
+                state.smart_hint.to_owned()
+            } else {
+                tr("smart.off")
+            };
+            toggle_row(ui, p, &tr("smart.title"), &hint, *state.smart, |value| {
+                *state.smart = value
+            });
+        }
+        if let Some(hint) = state.cover_hint {
+            row_divider(ui, p);
+            ui.label(RichText::new(hint).color(p.text_secondary).size(12.0));
         }
     });
 
@@ -498,8 +517,42 @@ fn trim_fps(fps: f64) -> String {
     }
 }
 
+fn format_elapsed(elapsed: std::time::Duration) -> String {
+    let total_secs = elapsed.as_secs();
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
 fn running_body(ui: &mut Ui, p: &Palette, running: &RunningState) {
+    ui.horizontal(|ui| {
+        if let Some(key) = running.stage {
+            ui.label(tr(key));
+        }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format_elapsed(running.elapsed))
+                    .size(12.0)
+                    .monospace()
+                    .color(p.text_secondary),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(tr("export.elapsed"))
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
+        });
+    });
+    ui.add_space(6.0);
     crate::widgets::progress::striped_progress(ui, p, running.percent / 100.0, 14.0);
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(250));
 
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -546,7 +599,8 @@ fn footer(ui: &mut Ui, p: &Palette, state: &ExportDialogState<'_>, action: &mut 
                 ExportMode::Lossless => state.plan.is_some(),
                 ExportMode::Precise => state.precise.is_some(),
             };
-            let can_start = has_plan && state.blocker.is_none() && state.output.is_some();
+            let can_start =
+                !state.cover_busy && has_plan && state.blocker.is_none() && state.output.is_some();
             ui.add_enabled_ui(can_start, |ui| {
                 if primary_button(ui, p, tr("export.start")).clicked() {
                     *action = ExportAction::Start;
@@ -565,4 +619,24 @@ fn footer(ui: &mut Ui, p: &Palette, state: &ExportDialogState<'_>, action: &mut 
             *action = ExportAction::Close;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_elapsed;
+    use std::time::Duration;
+
+    #[test]
+    fn format_elapsed_under_one_hour() {
+        assert_eq!(format_elapsed(Duration::ZERO), "00:00");
+        assert_eq!(format_elapsed(Duration::from_secs(9)), "00:09");
+        assert_eq!(format_elapsed(Duration::from_secs(65)), "01:05");
+        assert_eq!(format_elapsed(Duration::from_secs(3599)), "59:59");
+    }
+
+    #[test]
+    fn format_elapsed_one_hour_or_more() {
+        assert_eq!(format_elapsed(Duration::from_secs(3600)), "01:00:00");
+        assert_eq!(format_elapsed(Duration::from_secs(3661)), "01:01:01");
+    }
 }

@@ -86,6 +86,14 @@ impl MediaInfo {
         }
     }
 
+    /// Only attached pictures are collected as extra video streams during probing.
+    pub fn cover_index(&self) -> Option<u32> {
+        self.extra_streams
+            .iter()
+            .find(|x| x.codec_type == "video" && matches!(x.codec.as_str(), "mjpeg" | "png"))
+            .map(|x| x.index)
+    }
+
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
     }
@@ -138,7 +146,10 @@ pub fn parse(path: &Path, json: &[u8]) -> Result<MediaInfo, CoreError> {
     let video = raw
         .streams
         .iter()
-        .find(|stream| stream.codec_type.as_deref() == Some("video"))
+        .find(|stream| {
+            stream.codec_type.as_deref() == Some("video")
+                && stream.disposition.get("attached_pic") != Some(&1)
+        })
         .ok_or_else(|| CoreError::NoVideoStream {
             path: path.to_path_buf(),
         })?;
@@ -152,10 +163,11 @@ pub fn parse(path: &Path, json: &[u8]) -> Result<MediaInfo, CoreError> {
         .streams
         .iter()
         .filter(|stream| {
-            !matches!(
-                stream.codec_type.as_deref(),
-                Some("video") | Some("audio") | None
-            )
+            stream.disposition.get("attached_pic") == Some(&1)
+                || !matches!(
+                    stream.codec_type.as_deref(),
+                    Some("video") | Some("audio") | None
+                )
         })
         .map(|stream| ExtraStream {
             index: stream.index.unwrap_or(0),
@@ -275,6 +287,8 @@ struct RawFormat {
 
 #[derive(Debug, Deserialize)]
 struct RawStream {
+    #[serde(default)]
+    disposition: std::collections::BTreeMap<String, i32>,
     index: Option<u32>,
     codec_name: Option<String>,
     codec_long_name: Option<String>,

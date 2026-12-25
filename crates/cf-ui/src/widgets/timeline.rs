@@ -29,6 +29,9 @@ pub enum DragEdge {
 /// What the user did on the timeline this frame.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TimelineAction {
+    CoverFrame,
+    CoverFile,
+    CoverRemove,
     /// Move the playhead to this position.
     Seek {
         time: Time,
@@ -78,6 +81,9 @@ pub enum TimelineAction {
 
 /// Inputs the timeline needs from the app.
 pub struct TimelineInput<'a> {
+    pub cover: Option<&'a egui::TextureHandle>,
+    pub cover_busy: bool,
+    pub has_cover: bool,
     pub view: &'a TimelineView,
     pub project: &'a cf_core::Project,
     pub playhead: Time,
@@ -169,6 +175,65 @@ pub fn timeline(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>) -> (Vec<Tim
     draw_snap_guide(p, painter, rect, ruler, &view, input.drag);
     draw_seams(p, painter, rect, ruler, &view, input.project);
 
+    if !input.project.sources.is_empty() {
+        use crate::i18n::tr;
+        let cell = Rect::from_min_max(rect.min, pos2(body_left, ruler.bottom())).shrink(2.0);
+        let hit = ui
+            .interact(cell, ui.scope_id().with("cover"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        painter.rect_filled(
+            cell,
+            Metrics::RADIUS_XS_C,
+            if hit.hovered() {
+                p.bg_hover
+            } else {
+                p.accent_soft
+            },
+        );
+        if let Some(tex) = input.cover {
+            let size = tex.size_vec2();
+            let scale = (cell.width() / size.x).min(cell.height() / size.y);
+            painter.image(
+                tex.id(),
+                Rect::from_center_size(cell.center(), size * scale),
+                Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+                egui::Color32::WHITE,
+            );
+        } else {
+            let label = if input.cover_busy {
+                "…".to_owned()
+            } else if input.has_cover {
+                tr("cover.edit")
+            } else {
+                tr("cover.title")
+            };
+            painter.text(
+                cell.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(11.5),
+                p.accent,
+            );
+        }
+        egui::Popup::menu(&hit).show(|ui| {
+            if let Some(tex) = input.cover {
+                ui.add(egui::Image::new(tex).max_size(vec2(260., 160.)));
+                ui.separator();
+            }
+            if ui.button(tr("cover.frame")).clicked() {
+                actions.push(TimelineAction::CoverFrame);
+                ui.close();
+            }
+            if ui.button(tr("cover.file")).clicked() {
+                actions.push(TimelineAction::CoverFile);
+                ui.close();
+            }
+            if input.has_cover && ui.button(tr("cover.remove")).clicked() {
+                actions.push(TimelineAction::CoverRemove);
+                ui.close();
+            }
+        });
+    }
     handle_pointer(ui, &response, rect, ruler, &view, input, &mut actions);
     handle_wheel(ui, &response, &view, &mut actions);
 
