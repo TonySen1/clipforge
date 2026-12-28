@@ -68,6 +68,18 @@ pub fn show(ctx: &Context, p: &Palette, prefs: &mut Preferences) -> SettingsActi
                         ];
                         segmented(ui, p, &mut prefs.arrow_by_seconds, &options);
                     });
+                    row_divider(ui, p);
+
+                    row(
+                        ui,
+                        p,
+                        &tr("settings.selection_follows_playhead"),
+                        &tr("settings.selection_follows_playhead_hint"),
+                        60.0,
+                        |ui| {
+                            toggle_switch(ui, p, &mut prefs.selection_follows_playhead);
+                        },
+                    );
                 });
 
                 ui.add_space(10.0);

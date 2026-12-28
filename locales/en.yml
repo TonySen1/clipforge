@@ -59,8 +59,10 @@ settings:
   frame_step: "One frame"
   time_step: "By seconds"
   seconds: " s"
-  shift_second: "← / → moves 1 frame    ·    Shift + ← / → moves 1 s"
-  shift_frame: "← / → moves {} s    ·    Shift + ← / → moves 1 frame"
+  shift_second: "← / → or preview wheel moves 1 frame    ·    Shift moves 1 s"
+  shift_frame: "← / → or preview wheel moves {} s    ·    Shift moves 1 frame"
+  selection_follows_playhead: "Select clip under playhead"
+  selection_follows_playhead_hint: "Automatically select the clip the playhead moves onto for faster splitting and editing."
   title: Settings
   appearance: Appearance
   theme: Theme

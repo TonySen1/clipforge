@@ -145,6 +145,8 @@ pub struct Preferences {
     pub arrow_by_seconds: bool,
     /// Remember the last interval even while stepping by frame.
     pub arrow_seconds: u32,
+    /// Automatically select the clip under the playhead whenever it moves.
+    pub selection_follows_playhead: bool,
     pub preview_quality: PreviewQuality,
     /// Drop empty spans between clips instead of rendering them as black and
     /// silence. Lossless export cannot represent gaps at all, so this also
@@ -198,6 +200,7 @@ impl Default for Preferences {
             preview_volume_milli: 800,
             arrow_by_seconds: false,
             arrow_seconds: 1,
+            selection_follows_playhead: true,
             preview_quality: PreviewQuality::default(),
             remove_gaps_on_export: false,
             capture_suffix: crate::media::capture::DEFAULT_SUFFIX.to_owned(),
@@ -336,6 +339,7 @@ mod tests {
             preview_volume_milli: 375,
             arrow_by_seconds: true,
             arrow_seconds: 5,
+            selection_follows_playhead: false,
             remove_gaps_on_export: true,
             capture_suffix: "-poster".to_owned(),
             capture_format: CaptureFormat::Jpg,
@@ -376,6 +380,7 @@ mod tests {
         assert_eq!(parsed.locale, Locale::En);
         assert_eq!(parsed.preview_max_height, 720);
         assert_eq!(parsed.preview_quality, PreviewQuality::Full);
+        assert!(parsed.selection_follows_playhead);
         assert!(parsed.remember_export_dir);
         assert_eq!(parsed.last_export_dir, None);
     }

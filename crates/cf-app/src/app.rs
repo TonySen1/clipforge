@@ -187,6 +187,8 @@ pub struct ClipForgeApp {
     resume_after_scrub: bool,
     /// Inline editor state for the transport bar's playhead timecode.
     timecode_edit: cf_ui::widgets::TimecodeEditState,
+    /// Accumulated mouse wheel / trackpad deltas over the preview viewport.
+    preview_wheel: PreviewWheel,
 
     // --- audio ----------------------------------------------------------
     audio: crate::audio::AudioEngine,
@@ -333,6 +335,7 @@ impl ClipForgeApp {
             scrubbing: false,
             resume_after_scrub: false,
             timecode_edit: Default::default(),
+            preview_wheel: PreviewWheel::default(),
 
             audio,
             audio_worker: crate::audio::AudioWorker::spawn(),
@@ -564,44 +567,50 @@ impl ClipForgeApp {
         let duration = self.duration();
 
         let mut pick_requested = false;
-        ui.allocate_ui(egui::vec2(ui.available_width(), preview_h), |ui| {
-            match (
-                if self.shown_strip.is_some() {
-                    self.strip_texture.as_ref()
-                } else {
-                    self.frame_texture.as_ref()
-                },
-                has_clips,
-            ) {
-                (Some(texture), _) => {
-                    widgets::preview::preview_frame(ui, &p, texture, self.frame_aspect);
-                }
-                _ if has_clips && self.awaiting.is_some() => {
-                    widgets::preview::preview_empty(
+        let preview_area =
+            ui.allocate_ui(egui::vec2(ui.available_width(), preview_h), |ui| {
+                match (
+                    if self.shown_strip.is_some() {
+                        self.strip_texture.as_ref()
+                    } else {
+                        self.frame_texture.as_ref()
+                    },
+                    has_clips,
+                ) {
+                    (Some(texture), _) => {
+                        widgets::preview::preview_frame(ui, &p, texture, self.frame_aspect)
+                    }
+                    _ if has_clips && self.awaiting.is_some() => widgets::preview::preview_empty(
                         ui,
                         &p,
                         &tr("preview.loading"),
                         &tr("preview.loading_hint"),
                         Some(&self.icons),
                         false,
-                    );
-                }
-                _ => {
-                    if widgets::preview::preview_empty(
-                        ui,
-                        &p,
-                        &tr("preview.empty"),
-                        &tr("preview.hint"),
-                        Some(&self.icons),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        pick_requested = true;
+                    ),
+                    _ => {
+                        let resp = widgets::preview::preview_empty(
+                            ui,
+                            &p,
+                            &tr("preview.empty"),
+                            &tr("preview.hint"),
+                            Some(&self.icons),
+                            true,
+                        );
+                        if resp.clicked() {
+                            pick_requested = true;
+                        }
+                        resp
                     }
                 }
-            }
-        });
+            });
+        let preview_hovered =
+            preview_area.inner.hovered() || ui.rect_contains_pointer(preview_area.response.rect);
+        if has_clips {
+            self.handle_preview_wheel(ui, preview_hovered);
+        } else {
+            self.preview_wheel.clear();
+        }
         if pick_requested {
             self.pick_file();
         }
@@ -658,6 +667,142 @@ impl ClipForgeApp {
 
     fn duration(&self) -> cf_core::Time {
         self.project.duration()
+    }
+
+    /// Clip under the current playhead, including the exact end of the
+    /// timeline where the ruler stops one microsecond past the last clip's
+    /// half-open `[start, end)` range.
+    fn clip_under_playhead(&self) -> Option<cf_core::ClipId> {
+        let track = self.project.video_track()?;
+        let playhead = self.project.playhead;
+        if let Some(clip) = track.clip_at(playhead) {
+            return Some(clip.id);
+        }
+        let duration = track.end();
+        if duration > cf_core::Time::ZERO && playhead >= duration {
+            return track
+                .clip_at(duration.saturating_sub(cf_core::Time(1)))
+                .map(|clip| clip.id);
+        }
+        None
+    }
+
+    /// Syncs clip selection to whatever sits under the playhead when enabled.
+    fn sync_selection_to_playhead(&mut self) {
+        if !self.prefs.selection_follows_playhead {
+            return;
+        }
+        let target = self.clip_under_playhead();
+        if self.selected_clip != target {
+            self.selected_clip = target;
+            if self.export_open {
+                self.refresh_export_plan();
+            }
+        }
+    }
+
+    /// Moves the playhead and updates auto-selection when enabled.
+    fn set_playhead(&mut self, time: cf_core::Time) {
+        self.project.set_playhead(time);
+        self.sync_selection_to_playhead();
+    }
+
+    /// Steps the playhead by `steps` units using the same rules as `← / →`
+    /// (frame vs seconds preference, inverted while `shift` is held).
+    fn step_playhead(&mut self, steps: i64, shift: bool) {
+        if steps == 0 || self.duration() <= cf_core::Time::ZERO {
+            return;
+        }
+        let by_frame = shift == self.prefs.arrow_by_seconds;
+        let step = if by_frame {
+            self.active_frame_rate().frame_duration()
+        } else {
+            cf_core::Time::from_secs(if self.prefs.arrow_by_seconds {
+                self.prefs.arrow_seconds as f64
+            } else {
+                1.0
+            })
+        };
+        let signed = cf_core::Time(step.micros().saturating_mul(steps));
+        if by_frame {
+            self.timecode_edit.cancel();
+            self.resume_after_scrub = false;
+            self.scrubbing = false;
+            self.pause_transport();
+            self.project.nudge_playhead(signed);
+            self.sync_selection_to_playhead();
+            self.follow_playhead = true;
+            self.request_seek(true);
+        } else {
+            let target = self
+                .project
+                .playhead
+                .saturating_add(signed)
+                .clamp(cf_core::Time::ZERO, self.duration());
+            self.seek_keeping_playback(target, true);
+        }
+    }
+
+    /// Mouse wheel over the preview stage steps the playhead like `← / →`.
+    fn handle_preview_wheel(&mut self, ui: &Ui, hovered: bool) {
+        if !hovered
+            || self.settings_open
+            || self.about_open
+            || self.export_open
+            || self.drag.is_some()
+            || self.chapter_drag.is_some()
+            || egui::Popup::is_any_open(ui.ctx())
+        {
+            self.preview_wheel.clear();
+            return;
+        }
+
+        let events: Vec<(egui::MouseWheelUnit, egui::Vec2, egui::Modifiers)> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                        ..
+                    } => Some((*unit, *delta, *modifiers)),
+                    _ => None,
+                })
+                .collect()
+        });
+        if events.is_empty() {
+            return;
+        }
+
+        let now = Instant::now();
+        let mut batched: Option<(i64, bool)> = None;
+        for (unit, delta, modifiers) in events {
+            // Reserve Ctrl/Cmd/Alt + wheel (e.g. future preview canvas zoom).
+            if modifiers.ctrl || modifiers.command || modifiers.alt {
+                continue;
+            }
+            let steps = self.preview_wheel.push(unit, delta, now);
+            if steps == 0 {
+                continue;
+            }
+            match &mut batched {
+                Some((acc, shift)) if *shift == modifiers.shift => {
+                    *acc = acc.saturating_add(steps);
+                }
+                Some((acc, shift)) => {
+                    let (prev_steps, prev_shift) = (*acc, *shift);
+                    batched = Some((steps, modifiers.shift));
+                    self.step_playhead(prev_steps, prev_shift);
+                }
+                None => {
+                    batched = Some((steps, modifiers.shift));
+                }
+            }
+        }
+        if let Some((steps, shift)) = batched {
+            self.step_playhead(steps, shift);
+        }
     }
 
     /// Frame rate of whatever sits under the playhead, used for frame stepping.
@@ -800,7 +945,7 @@ impl ClipForgeApp {
     fn start_playback(&mut self) {
         use crate::preview::Span;
         if self.project.playhead >= self.duration() {
-            self.project.set_playhead(cf_core::Time::ZERO);
+            self.set_playhead(cf_core::Time::ZERO);
         }
         let Some(engine) = &self.engine else {
             return;
@@ -1035,7 +1180,7 @@ impl ClipForgeApp {
         self.resume_after_scrub = false;
         self.scrubbing = false;
         self.timecode_edit.cancel();
-        self.project.set_playhead(target);
+        self.set_playhead(target);
         self.reset_audio();
         self.follow_playhead = true;
         if was_playing && self.project.playhead < self.duration() {
@@ -1061,7 +1206,7 @@ impl ClipForgeApp {
                 self.resume_after_scrub = self.playing_preview;
             }
             self.pause_transport();
-            self.project.set_playhead(time);
+            self.set_playhead(time);
             // Invalidate the queued audio: it belongs to the old spot.
             self.reset_audio();
             self.seek_frame(false, true);
@@ -1069,7 +1214,7 @@ impl ClipForgeApp {
         } else {
             let resume = std::mem::take(&mut self.resume_after_scrub) || self.playing_preview;
             self.scrubbing = false;
-            self.project.set_playhead(time);
+            self.set_playhead(time);
             self.reset_audio();
             if resume && self.project.playhead < self.duration() {
                 self.pause_transport();
@@ -1126,7 +1271,7 @@ impl ClipForgeApp {
             match run.poll(ctx, audio, Instant::now()) {
                 Presentation::Wait => {
                     if let Some(at) = run.position(Instant::now()) {
-                        self.project.set_playhead(at);
+                        self.set_playhead(at);
                         self.ensure_audio_ahead();
                         self.maybe_start_audio();
                     }
@@ -1134,7 +1279,7 @@ impl ClipForgeApp {
                 }
                 Presentation::Finished(end) => {
                     self.pause_transport();
-                    self.project.set_playhead(end);
+                    self.set_playhead(end);
                     return;
                 }
                 Presentation::Failed(e) => {
@@ -1144,7 +1289,7 @@ impl ClipForgeApp {
                 }
                 Presentation::Picture(frame) => {
                     self.playback_frame_shown = true;
-                    self.project.set_playhead(audio.unwrap_or(frame.time));
+                    self.set_playhead(audio.unwrap_or(frame.time));
                     self.follow_playhead = true;
                     self.maybe_start_audio();
                     self.ensure_audio_ahead();
@@ -2201,16 +2346,31 @@ impl ClipForgeApp {
 
     // --- edit commands ---------------------------------------------------
 
-    /// Splits the selected clip at the playhead.
+    /// Splits the selected clip (or the clip under the playhead) at the playhead.
     fn split_at_playhead(&mut self) {
-        let Some(clip_id) = self.selected_clip else {
+        let at = self.project.playhead;
+        let clip_id = self
+            .selected_clip
+            .filter(|id| {
+                self.project
+                    .clip(*id)
+                    .is_some_and(|e| e.clip.timeline_start < at && at < e.clip.timeline_end())
+            })
+            .or_else(|| {
+                self.project
+                    .video_track()
+                    .and_then(|track| track.clip_at(at))
+                    .map(|clip| clip.id)
+            })
+            .or(self.selected_clip);
+
+        let Some(clip_id) = clip_id else {
             self.notify(StatusMessage::EditFailed(
                 tr("edit.select_first").to_string(),
             ));
             return;
         };
 
-        let at = self.project.playhead;
         let rate = self.active_frame_rate();
         let result = self
             .history
@@ -2219,7 +2379,14 @@ impl ClipForgeApp {
             });
 
         match result {
-            Ok(()) => self.after_edit(),
+            Ok(()) => {
+                if self.prefs.selection_follows_playhead {
+                    self.sync_selection_to_playhead();
+                } else {
+                    self.selected_clip = Some(clip_id);
+                }
+                self.after_edit();
+            }
             Err(err) => self.notify(StatusMessage::EditFailed(err.to_string())),
         }
     }
@@ -2279,6 +2446,7 @@ impl ClipForgeApp {
     }
 
     fn undo(&mut self) {
+        let before_playhead = self.project.playhead;
         match self.history.undo(&mut self.project) {
             Some(label) => {
                 // The clip the user was looking at may be gone; drop the
@@ -2288,6 +2456,9 @@ impl ClipForgeApp {
                     .is_some_and(|id| self.project.clip(id).is_none())
                 {
                     self.selected_clip = None;
+                }
+                if self.project.playhead != before_playhead {
+                    self.sync_selection_to_playhead();
                 }
                 self.notify(StatusMessage::Undone(label));
                 self.after_edit();
@@ -2299,8 +2470,18 @@ impl ClipForgeApp {
     }
 
     fn redo(&mut self) {
+        let before_playhead = self.project.playhead;
         match self.history.redo(&mut self.project) {
             Some(label) => {
+                if self
+                    .selected_clip
+                    .is_some_and(|id| self.project.clip(id).is_none())
+                {
+                    self.selected_clip = None;
+                }
+                if self.project.playhead != before_playhead {
+                    self.sync_selection_to_playhead();
+                }
                 self.notify(StatusMessage::Redone(label));
                 self.after_edit();
             }
@@ -2316,7 +2497,11 @@ impl ClipForgeApp {
         self.chapter_edit = None;
         let duration = self.duration();
         let playhead = self.project.playhead;
-        self.project.set_playhead(playhead.min(duration));
+        let clamped = playhead.min(duration);
+        self.project.set_playhead(clamped);
+        if clamped != playhead || self.selected_clip.is_none() {
+            self.sync_selection_to_playhead();
+        }
         // The clip shape changed under the playhead; queued PCM may now map to
         // different source times.
         self.reset_audio();
@@ -2401,34 +2586,7 @@ impl ClipForgeApp {
         }
 
         if let Some((key, shift)) = arrow {
-            let by_frame = shift == self.prefs.arrow_by_seconds;
-            let delta = if by_frame {
-                self.active_frame_rate().frame_duration()
-            } else {
-                cf_core::Time::from_secs(if self.prefs.arrow_by_seconds {
-                    self.prefs.arrow_seconds as f64
-                } else {
-                    1.0
-                })
-            };
-            let signed = if key == Key::ArrowLeft {
-                cf_core::Time(-delta.micros())
-            } else {
-                delta
-            };
-            if by_frame {
-                self.stop_playback();
-                self.project.nudge_playhead(signed);
-                self.follow_playhead = true;
-                self.request_seek(true);
-            } else {
-                let target = self
-                    .project
-                    .playhead
-                    .saturating_add(signed)
-                    .clamp(cf_core::Time::ZERO, self.duration());
-                self.seek_keeping_playback(target, true);
-            }
+            self.step_playhead(if key == Key::ArrowLeft { -1 } else { 1 }, shift);
         }
 
         if jump_start {
@@ -2497,6 +2655,7 @@ impl ClipForgeApp {
         self.drag_before = None;
         self.scrubbing = false;
         self.timecode_edit.cancel();
+        self.preview_wheel.clear();
         self.timeline_view = Default::default();
         self.fit_timeline = true;
         self.follow_playhead = true;
@@ -2605,7 +2764,7 @@ impl ClipForgeApp {
                 .map(|entry| entry.clip.timeline_start);
             if let Some(start) = start {
                 self.stop_playback();
-                self.project.set_playhead(start);
+                self.set_playhead(start);
                 self.request_seek(false);
             }
         }
@@ -2682,7 +2841,7 @@ impl ClipForgeApp {
             }
             TransportAction::PrevFrame => {
                 self.stop_playback();
-                self.project.set_playhead(crate::preview::step_frames(
+                self.set_playhead(crate::preview::step_frames(
                     self.project.playhead,
                     self.active_frame_rate(),
                     -1,
@@ -2692,7 +2851,7 @@ impl ClipForgeApp {
             }
             TransportAction::NextFrame => {
                 self.stop_playback();
-                self.project.set_playhead(crate::preview::step_frames(
+                self.set_playhead(crate::preview::step_frames(
                     self.project.playhead,
                     self.active_frame_rate(),
                     1,
@@ -2856,7 +3015,7 @@ impl ClipForgeApp {
                 .map(|entry| entry.clip.timeline_start);
             if let Some(start) = start {
                 self.stop_playback();
-                self.project.set_playhead(start);
+                self.set_playhead(start);
                 self.request_seek(false);
             }
             return;
@@ -3134,9 +3293,13 @@ impl ClipForgeApp {
     fn dialogs(&mut self, ctx: &Context) {
         if self.settings_open {
             let p = self.palette;
+            let was_follow = self.prefs.selection_follows_playhead;
             match settings::show(ctx, &p, &mut self.prefs) {
                 settings::SettingsAction::Close => self.settings_open = false,
                 settings::SettingsAction::Changed => {
+                    if !was_follow && self.prefs.selection_follows_playhead {
+                        self.sync_selection_to_playhead();
+                    }
                     self.apply_preferences(ctx, Some(StatusMessage::SettingsSaved));
                 }
                 settings::SettingsAction::None => {}
@@ -3303,6 +3466,78 @@ impl eframe::App for ClipForgeApp {
         self.dialogs(&ctx);
         self.export_dialog(&ctx);
         self.draw_drop_overlay(&ctx);
+    }
+}
+
+/// Accumulates mouse wheel / trackpad deltas over the preview viewport into
+/// discrete playhead steps.
+#[derive(Clone, Debug, Default)]
+struct PreviewWheel {
+    line_accum: f32,
+    point_accum: f32,
+    last_event: Option<Instant>,
+}
+
+impl PreviewWheel {
+    /// Trackpad logical pixels required for one discrete step.
+    const POINT_STEP: f32 = 24.0;
+    /// Clear leftover fractional accumulation after a pause.
+    const IDLE_RESET: Duration = Duration::from_millis(300);
+
+    fn clear(&mut self) {
+        self.line_accum = 0.0;
+        self.point_accum = 0.0;
+        self.last_event = None;
+    }
+
+    fn push(&mut self, unit: egui::MouseWheelUnit, delta: egui::Vec2, now: Instant) -> i64 {
+        if self
+            .last_event
+            .is_some_and(|prev| now.saturating_duration_since(prev) >= Self::IDLE_RESET)
+        {
+            self.line_accum = 0.0;
+            self.point_accum = 0.0;
+        }
+        self.last_event = Some(now);
+
+        // Scroll down (negative y) or right (negative x) advances forward (`->`);
+        // scroll up or left steps backward (`<-`).
+        let raw = if delta.y.abs() >= delta.x.abs() {
+            -delta.y
+        } else {
+            -delta.x
+        };
+        if !raw.is_finite() || raw == 0.0 {
+            return 0;
+        }
+
+        match unit {
+            egui::MouseWheelUnit::Line => {
+                if self.line_accum != 0.0 && self.line_accum.signum() != raw.signum() {
+                    self.line_accum = 0.0;
+                }
+                self.line_accum += raw;
+                let steps = self.line_accum.trunc() as i64;
+                self.line_accum -= steps as f32;
+                steps
+            }
+            egui::MouseWheelUnit::Point => {
+                if self.point_accum != 0.0 && self.point_accum.signum() != raw.signum() {
+                    self.point_accum = 0.0;
+                }
+                self.point_accum += raw;
+                let steps = (self.point_accum / Self::POINT_STEP).trunc() as i64;
+                self.point_accum -= steps as f32 * Self::POINT_STEP;
+                steps
+            }
+            egui::MouseWheelUnit::Page => {
+                if raw > 0.0 {
+                    1
+                } else {
+                    -1
+                }
+            }
+        }
     }
 }
 
@@ -4054,6 +4289,230 @@ mod project_tests {
         app.open_export();
         assert_eq!(app.export_output_text, "second-edited.mp4");
         assert_eq!(app.export_output, Some(PathBuf::from("second-edited.mp4")));
+        eframe::App::on_exit(&mut app);
+    }
+
+    #[test]
+    fn selection_follows_playhead_across_splits_gaps_and_end_boundary() {
+        use cf_core::Time;
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        assert!(app.prefs.selection_follows_playhead);
+        add_video(&mut app, "part1.mp4");
+        let dur = app.duration();
+        assert!(dur > Time(3_000_000));
+
+        // Split at 1s -> playhead sits at start of the right half, so auto-select
+        // moves to the right half and a second split at 2s works without clicking.
+        app.handle_transport(TransportAction::Seek(Time(1_000_000)));
+        let left_id = app.selected_clip.unwrap();
+        app.split_at_playhead();
+        let clips: Vec<_> = app.project.video_track().unwrap().clips.clone();
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].id, left_id);
+        let right_id = clips[1].id;
+        assert_eq!(app.selected_clip, Some(right_id));
+
+        app.handle_transport(TransportAction::Seek(Time(2_000_000)));
+        assert_eq!(app.selected_clip, Some(right_id));
+        app.split_at_playhead();
+        let clips: Vec<_> = app.project.video_track().unwrap().clips.clone();
+        assert_eq!(clips.len(), 3);
+        let middle_id = clips[1].id;
+        let tail_id = clips[2].id;
+        assert_eq!(app.selected_clip, Some(tail_id));
+
+        // Seeking back into the first clip selects it; seeking to the exact
+        // timeline end keeps the final clip selected.
+        app.handle_timeline_seek(Time(500_000), true);
+        assert_eq!(app.selected_clip, Some(left_id));
+        app.handle_transport(TransportAction::Seek(dur));
+        assert_eq!(app.selected_clip, Some(tail_id));
+
+        // Deleting the middle clip creates a gap; moving the playhead into the
+        // gap clears selection, and moving back onto a clip re-selects it.
+        app.selected_clip = Some(middle_id);
+        app.delete_selected();
+        app.handle_transport(TransportAction::Seek(Time(1_500_000)));
+        assert_eq!(app.selected_clip, None);
+        app.handle_transport(TransportAction::Seek(Time(2_500_000)));
+        assert_eq!(app.selected_clip, Some(tail_id));
+
+        // Manual click onto another clip is preserved until the playhead moves.
+        app.selected_clip = Some(left_id);
+        assert_eq!(app.selected_clip, Some(left_id));
+        app.step_playhead(1, false);
+        assert_eq!(app.selected_clip, Some(tail_id));
+
+        // Disabling the preference keeps selection sticky across playhead moves,
+        // while `split_at_playhead` still splits the clip under the playhead.
+        app.prefs.selection_follows_playhead = false;
+        app.selected_clip = Some(left_id);
+        app.handle_transport(TransportAction::Seek(Time(2_500_000)));
+        assert_eq!(app.selected_clip, Some(left_id));
+        app.split_at_playhead();
+        assert_eq!(app.project.video_track().unwrap().clips.len(), 3);
+        eframe::App::on_exit(&mut app);
+    }
+
+    #[test]
+    fn preview_wheel_quantizes_lines_points_and_direction_reversals() {
+        let mut wheel = PreviewWheel::default();
+        let t0 = Instant::now();
+
+        // Standard mouse wheel: down (-y) -> +1 (forward), up (+y) -> -1 (back).
+        assert_eq!(
+            wheel.push(egui::MouseWheelUnit::Line, egui::vec2(0.0, -1.0), t0),
+            1
+        );
+        assert_eq!(
+            wheel.push(egui::MouseWheelUnit::Line, egui::vec2(0.0, 1.0), t0),
+            -1
+        );
+        // Horizontal tilt right (-x) -> +1 (forward).
+        assert_eq!(
+            wheel.push(egui::MouseWheelUnit::Line, egui::vec2(-1.0, 0.0), t0),
+            1
+        );
+
+        // Fractional high-res mouse deltas accumulate to 1 step, and reversing
+        // direction discards stale opposite-sign residue immediately.
+        assert_eq!(
+            wheel.push(egui::MouseWheelUnit::Line, egui::vec2(0.0, -0.4), t0),
+            0
+        );
+        assert_eq!(
+            wheel.push(egui::MouseWheelUnit::Line, egui::vec2(0.0, -0.4), t0),
+            0
+        );
+        assert_eq!(
+            wheel.push(egui::MouseWheelUnit::Line, egui::vec2(0.0, -0.4), t0),
+            1
+        );
+        // Residual +0.2 is discarded when reversing upward.
+        assert_eq!(
+            wheel.push(egui::MouseWheelUnit::Line, egui::vec2(0.0, 1.0), t0),
+            -1
+        );
+
+        // Touchpad pixel deltas step every 24 logical pixels.
+        assert_eq!(
+            wheel.push(egui::MouseWheelUnit::Point, egui::vec2(0.0, -12.0), t0),
+            0
+        );
+        assert_eq!(
+            wheel.push(egui::MouseWheelUnit::Point, egui::vec2(0.0, -12.0), t0),
+            1
+        );
+
+        // Idle pause clears leftover sub-threshold accumulation.
+        assert_eq!(
+            wheel.push(egui::MouseWheelUnit::Point, egui::vec2(0.0, -20.0), t0),
+            0
+        );
+        assert_eq!(
+            wheel.push(
+                egui::MouseWheelUnit::Point,
+                egui::vec2(0.0, -10.0),
+                t0 + PreviewWheel::IDLE_RESET
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn preview_panel_wheel_steps_playhead_and_respects_modifiers_and_hover() {
+        use cf_core::Time;
+        use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        add_video(&mut app, "test.mp4");
+        let frame = app.active_frame_rate().frame_duration();
+
+        let run_wheel = |app: &mut ClipForgeApp,
+                         pointer: egui::Pos2,
+                         delta: egui::Vec2,
+                         modifiers: Modifiers| {
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 500.0));
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::MouseWheel {
+                        unit: MouseWheelUnit::Line,
+                        delta,
+                        phase: TouchPhase::Move,
+                        source: MouseWheelSource::Wheel,
+                        modifiers,
+                    },
+                ],
+                ..Default::default()
+            });
+            egui::Area::new(egui::Id::unique("preview_wheel_test"))
+                .fixed_pos(screen.min)
+                .show(&ctx, |ui| {
+                    ui.set_min_size(screen.size());
+                    ui.set_max_size(screen.size());
+                    app.preview_panel(ui);
+                });
+            ctx.end_pass().textures_delta.clear();
+            app.project.playhead
+        };
+
+        let inside = egui::pos2(400.0, 200.0);
+        let outside = egui::pos2(400.0, 495.0);
+
+        // Load a dummy preview frame so `preview_frame` is exercised, and warm
+        // up the test area so egui registers its layer for hit-testing.
+        let img = egui::ColorImage::filled([4, 4], egui::Color32::BLACK);
+        app.frame_texture = Some(ctx.load_texture("test_frame", img, egui::TextureOptions::LINEAR));
+        for _ in 0..2 {
+            let _ = run_wheel(&mut app, inside, egui::Vec2::ZERO, Modifiers::NONE);
+        }
+        assert_eq!(
+            run_wheel(&mut app, inside, egui::vec2(0.0, -1.0), Modifiers::NONE),
+            frame
+        );
+        // Shift + wheel down moves by 1 second (same as Shift + Right Arrow).
+        assert_eq!(
+            run_wheel(&mut app, inside, egui::vec2(0.0, -1.0), Modifiers::SHIFT),
+            Time(1_000_000 + frame.micros())
+        );
+        // Wheel up moves back 1 frame.
+        assert_eq!(
+            run_wheel(&mut app, inside, egui::vec2(0.0, 1.0), Modifiers::NONE),
+            Time(1_000_000)
+        );
+        // Still works when playhead is in a gap (no frame texture, hovering matte).
+        app.frame_texture = None;
+        let matte_corner = egui::pos2(20.0, 20.0);
+        assert_eq!(
+            run_wheel(
+                &mut app,
+                matte_corner,
+                egui::vec2(0.0, -1.0),
+                Modifiers::NONE
+            ),
+            Time(1_000_000 + frame.micros())
+        );
+        // Ctrl + wheel is ignored (reserved for future zoom).
+        assert_eq!(
+            run_wheel(&mut app, inside, egui::vec2(0.0, -1.0), Modifiers::CTRL),
+            Time(1_000_000 + frame.micros())
+        );
+        // Wheel outside preview stage (over transport bar) does not step.
+        assert_eq!(
+            run_wheel(&mut app, outside, egui::vec2(0.0, -1.0), Modifiers::NONE),
+            Time(1_000_000 + frame.micros())
+        );
+        // Wheel while a modal is open is ignored.
+        app.settings_open = true;
+        assert_eq!(
+            run_wheel(&mut app, inside, egui::vec2(0.0, -1.0), Modifiers::NONE),
+            Time(1_000_000 + frame.micros())
+        );
+
         eframe::App::on_exit(&mut app);
     }
 }

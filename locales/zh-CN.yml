@@ -59,8 +59,10 @@ settings:
   frame_step: "逐帧"
   time_step: "按秒跳转"
   seconds: " 秒"
-  shift_second: "← / → 移动 1 帧    ·    Shift + ← / → 移动 1 秒"
-  shift_frame: "← / → 移动 {} 秒    ·    Shift + ← / → 移动 1 帧"
+  shift_second: "← / → 或预览窗滚轮移动 1 帧    ·    按住 Shift 移动 1 秒"
+  shift_frame: "← / → 或预览窗滚轮移动 {} 秒    ·    按住 Shift 移动 1 帧"
+  selection_follows_playhead: "指针自动选择当前片段"
+  selection_follows_playhead_hint: "播放头移动时自动选中所在片段，便于连续分割与编辑。"
   title: 设置
   appearance: 外观
   theme: 主题
