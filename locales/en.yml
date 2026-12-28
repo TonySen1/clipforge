@@ -119,6 +119,9 @@ status:
   captured: Screenshot saved
   capture_failed: Screenshot failed
   capture_no_frame: No frame under the playhead
+  chapter_added: Chapter added
+  chapters_generated: "Generated {} chapters from clips"
+  chapters_copied: "Copied {} chapter timestamps"
 
 media:
   sources: Media
@@ -133,6 +136,7 @@ media:
   video_codec: Video codec
   audio_codec: Audio codec
   keyframes: Keyframes
+  chapters: Chapters
   container: Container
   size: File size
   bit_rate: Bit rate
@@ -157,6 +161,12 @@ edit:
   trim: Trim clip
   delete: Delete clip
   merge: Merge clips
+  chapter_add: Add chapter
+  chapter_rename: Rename chapter
+  chapter_move: Move chapter
+  chapter_delete: Delete chapter
+  chapter_clear: Clear chapters
+  chapter_generate: Generate chapters from clips
   select_first: Select a clip first
   no_neighbour: No adjacent clip to merge with
   nothing_to_undo: Nothing to undo
@@ -283,3 +293,21 @@ cover:
   busy: "Preparing cover, please wait…"
   embed: "MP4 cover will be embedded. Explorer display depends on your system."
   skip: "Cover will be omitted. Choose MP4 to include it."
+
+chapter:
+  title: Chapters
+  add: Add chapter
+  add_hint: Add a chapter at the playhead (C)
+  add_here: "Add chapter here ({})"
+  list_hint: Manage chapter markers
+  empty: No chapters yet. Press C or click “+” to add one at the playhead.
+  default_name: Chapter
+  from_clips: From clips
+  from_clips_hint: Create chapter markers at the start of each video clip
+  copy_text: Copy list
+  copy_text_hint: Copy “00:00 Title” timestamps for YouTube / Bilibili descriptions
+  clear: Clear all
+  delete: Delete chapter
+  rename_placeholder: Chapter title
+  marker_hint: "Click to jump · Drag to move · Right-click to edit"
+  export_embed: "{} chapters will be embedded in the exported file."

@@ -301,6 +301,13 @@ pub fn metadata(ui: &mut Ui, p: &Palette, source: Option<&MediaSource>) {
         rows.push((tr("media.size").to_string(), fmt_bytes(size), true));
     }
     rows.push((tr("media.keyframes").to_string(), keyframes, true));
+    if !info.chapters.is_empty() {
+        rows.push((
+            tr("media.chapters").to_string(),
+            info.chapters.len().to_string(),
+            true,
+        ));
+    }
 
     egui::Frame::new()
         .fill(p.bg_base)

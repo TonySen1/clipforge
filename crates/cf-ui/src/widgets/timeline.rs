@@ -4,10 +4,11 @@
 //! `TimelineView`, draws them, and reports what the user did as a
 //! `TimelineAction`. The app layer decides what those actions mean.
 
+use crate::i18n::tr;
 use crate::theme::{Metrics, Palette};
 use crate::widgets::snap::{self, SnapKind, SnapResult};
 use crate::widgets::timeline_view::{format_tick, visible_ticks, TimelineView, TRACK_HEAD_WIDTH};
-use cf_core::domain::{ClipRef, TrackKind};
+use cf_core::domain::{format_chapter_timestamp, ChapterId, ClipRef, TrackKind};
 use cf_core::time::Time;
 use egui::{pos2, vec2, Align2, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 
@@ -77,6 +78,38 @@ pub enum TimelineAction {
     /// Undo / redo, mirrored here so the timeline owns its own edit controls.
     Undo,
     Redo,
+    /// Add a chapter marker at the current playhead.
+    AddChapter,
+    /// Add a chapter marker at a specific timeline position.
+    AddChapterAt(Time),
+    /// Jump playhead to an existing chapter marker.
+    JumpChapter(ChapterId),
+    /// Rename an existing chapter marker.
+    RenameChapter {
+        id: ChapterId,
+        title: String,
+    },
+    /// Delete a chapter marker.
+    DeleteChapter(ChapterId),
+    /// Remove every chapter marker.
+    ClearChapters,
+    /// Generate chapter markers from video clip start edges.
+    ChaptersFromClips,
+    /// Copy plain-text chapter timestamp list to the clipboard.
+    CopyChaptersText,
+    /// Start dragging a chapter marker along the ruler.
+    ChapterDragStarted {
+        id: ChapterId,
+    },
+    /// Pointer moved while dragging a chapter marker.
+    ChapterDragMoved {
+        at: Time,
+        snap: SnapResult,
+    },
+    /// Commit chapter drag.
+    ChapterDragFinished,
+    /// Cancel chapter drag (Escape).
+    ChapterDragCancelled,
 }
 
 /// Inputs the timeline needs from the app.
@@ -94,6 +127,10 @@ pub struct TimelineInput<'a> {
     pub empty_hint: &'a str,
     /// In-flight drag, owned by the app so a drag survives frames.
     pub drag: Option<&'a DragState>,
+    /// In-flight chapter marker drag, owned by the app.
+    pub chapter_drag: Option<&'a ChapterDragState>,
+    /// Active inline chapter title draft `(chapter_id, buffer)`.
+    pub chapter_edit: &'a mut Option<(ChapterId, String)>,
     /// True while a ruler scrub is in progress (owned by the app so it
     /// survives the pointer leaving the widget).
     pub scrubbing: bool,
@@ -116,12 +153,25 @@ pub struct DragState {
     pub snap: Option<SnapResult>,
 }
 
+/// A chapter marker drag in progress.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChapterDragState {
+    pub id: ChapterId,
+    pub preview_at: Time,
+    pub snap: Option<SnapResult>,
+}
+
 /// Draws the timeline and returns everything the user did.
 ///
 /// Also returns the width of the track area it actually drew, because the app
 /// layer needs that number for zoom anchoring and scrolling.
-pub fn timeline(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>) -> (Vec<TimelineAction>, f32) {
+pub fn timeline(
+    ui: &mut Ui,
+    p: &Palette,
+    input: &mut TimelineInput<'_>,
+) -> (Vec<TimelineAction>, f32) {
     let mut actions = Vec::new();
+    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     ui.spacing_mut().item_spacing.y = 0.0;
 
     header(ui, p, input, &mut actions);
@@ -145,7 +195,7 @@ pub fn timeline(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>) -> (Vec<Tim
         Sense::click_and_drag(),
     );
 
-    let painter = ui.painter();
+    let painter = ui.painter().clone();
     let body_left = rect.left() + TRACK_HEAD_WIDTH;
     let body_right = rect.right();
     let body_width = (body_right - body_left).max(1.0);
@@ -167,16 +217,24 @@ pub fn timeline(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>) -> (Vec<Tim
         pos2(body_right, rect.top() + RULER_HEIGHT),
     );
 
-    draw_track_heads(p, painter, rect, body_left);
-    draw_ruler(p, painter, ruler, &view);
-    draw_tracks(p, painter, rect, ruler, &view, input, &mut actions);
-    draw_playhead(p, painter, rect, ruler, &view, input.playhead);
-    draw_empty_hint(p, painter, rect, body_left, input);
-    draw_snap_guide(p, painter, rect, ruler, &view, input.drag);
-    draw_seams(p, painter, rect, ruler, &view, input.project);
+    draw_track_heads(p, &painter, rect, body_left);
+    draw_ruler(p, &painter, ruler, &view);
+    draw_tracks(p, &painter, rect, ruler, &view, input, &mut actions);
+    let chapter_hit = draw_and_interact_chapters(ui, p, ruler, &view, input, &mut actions);
+    draw_playhead(p, &painter, rect, ruler, &view, input.playhead);
+    draw_empty_hint(p, &painter, rect, body_left, input);
+    draw_snap_guide(
+        p,
+        &painter,
+        rect,
+        ruler,
+        &view,
+        input.drag,
+        input.chapter_drag,
+    );
+    draw_seams(p, &painter, rect, ruler, &view, input.project);
 
     if !input.project.sources.is_empty() {
-        use crate::i18n::tr;
         let cell = Rect::from_min_max(rect.min, pos2(body_left, ruler.bottom())).shrink(2.0);
         let hit = ui
             .interact(cell, ui.scope_id().with("cover"), Sense::click())
@@ -234,13 +292,29 @@ pub fn timeline(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>) -> (Vec<Tim
             }
         });
     }
-    handle_pointer(ui, &response, rect, ruler, &view, input, &mut actions);
+    handle_pointer(
+        ui,
+        &response,
+        rect,
+        ruler,
+        &view,
+        input,
+        chapter_hit,
+        popup_was_open,
+        &mut actions,
+    );
+    handle_timeline_context_menu(ui, &response, ruler, &view, input, &mut actions);
     handle_wheel(ui, &response, &view, &mut actions);
 
     (actions, view.width)
 }
 
-fn header(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>, actions: &mut Vec<TimelineAction>) {
+fn header(
+    ui: &mut Ui,
+    p: &Palette,
+    input: &mut TimelineInput<'_>,
+    actions: &mut Vec<TimelineAction>,
+) {
     // Exact same height as the transport bar above it, with left and right
     // clusters both locked to `bar_rect.center().y` so every label and icon
     // shares one horizontal centerline.
@@ -387,6 +461,51 @@ fn header(ui: &mut Ui, p: &Palette, input: &TimelineInput<'_>, actions: &mut Vec
                     .color(p.text_muted),
             );
 
+            // Chapter pill sits right beside the zoom group and only appears
+            // once the project actually has chapters (imported or user-added).
+            if !input.project.chapters.is_empty() {
+                crate::widgets::controls::toolbar_divider(ui, p, 20.0);
+                let has_media = !input.project.sources.is_empty();
+                let list_label =
+                    format!("{} ({})", tr("chapter.title"), input.project.chapters.len());
+                let mut list_btn = None;
+                tool_group_frame(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        // Parent layout is right-to-left, so list_btn first
+                        // places `+` on the left and `Chapters (N)` on the right.
+                        let btn = header_text_button_enabled(
+                            ui,
+                            p,
+                            &list_label,
+                            &tr("chapter.list_hint"),
+                            false,
+                            true,
+                        );
+                        list_btn = Some(btn);
+                        if header_text_button_enabled(
+                            ui,
+                            p,
+                            "+",
+                            &tr("chapter.add_hint"),
+                            true,
+                            has_media,
+                        )
+                        .clicked()
+                        {
+                            actions.push(TimelineAction::AddChapter);
+                        }
+                    });
+                });
+                if let Some(btn) = list_btn {
+                    egui::Popup::menu(&btn)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            chapters_popover(ui, p, input, actions);
+                        });
+                }
+            }
+
             crate::widgets::controls::toolbar_divider(ui, p, 20.0);
             let options = cf_core::PreviewQuality::ALL.map(|q| (q, q.label()));
             let mut quality = input.preview_quality;
@@ -418,6 +537,17 @@ fn header_text_button(
     tooltip: &str,
     square: bool,
 ) -> Response {
+    header_text_button_enabled(ui, p, label, tooltip, square, true)
+}
+
+fn header_text_button_enabled(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    tooltip: &str,
+    square: bool,
+    enabled: bool,
+) -> Response {
     let font = FontId::proportional(if square { 13.5 } else { 11.5 });
     let galley = ui
         .painter()
@@ -427,10 +557,15 @@ fn header_text_button(
     } else {
         (galley.size().x + 14.0).max(36.0)
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 22.0), sense);
     let response = response.on_hover_text(tooltip);
-    let hovered = response.hovered();
-    let pressed = response.is_pointer_button_down_on();
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -438,7 +573,9 @@ fn header_text_button(
         let fill = if pressed { p.accent_soft } else { p.bg_hover };
         ui.painter().rect_filled(rect, Metrics::RADIUS_XS_C, fill);
     }
-    let color = if pressed {
+    let color = if !enabled {
+        p.text_muted.gamma_multiply(0.6)
+    } else if pressed {
         p.accent
     } else if hovered {
         p.text_primary
@@ -448,6 +585,199 @@ fn header_text_button(
     ui.painter()
         .text(rect.center(), Align2::CENTER_CENTER, label, font, color);
     response
+}
+
+fn chapters_popover(
+    ui: &mut Ui,
+    p: &Palette,
+    input: &mut TimelineInput<'_>,
+    actions: &mut Vec<TimelineAction>,
+) {
+    ui.set_min_width(336.0);
+    ui.set_max_width(360.0);
+    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+
+    let has_clips = input
+        .project
+        .video_track()
+        .is_some_and(|t| !t.clips.is_empty());
+    let chapters = &input.project.chapters;
+
+    // Action row at top of popover.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ui
+            .add_enabled(
+                has_clips,
+                egui::Button::new(format!("+ {}", tr("chapter.add"))),
+            )
+            .on_hover_text(tr("chapter.add_hint"))
+            .clicked()
+        {
+            actions.push(TimelineAction::AddChapter);
+        }
+        if has_clips
+            && ui
+                .button(tr("chapter.from_clips"))
+                .on_hover_text(tr("chapter.from_clips_hint"))
+                .clicked()
+        {
+            actions.push(TimelineAction::ChaptersFromClips);
+        }
+        if !chapters.is_empty()
+            && ui
+                .button(tr("chapter.copy_text"))
+                .on_hover_text(tr("chapter.copy_text_hint"))
+                .clicked()
+        {
+            actions.push(TimelineAction::CopyChaptersText);
+        }
+    });
+
+    ui.separator();
+
+    if chapters.is_empty() {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(tr("chapter.empty"))
+                    .size(11.5)
+                    .color(p.text_muted),
+            )
+            .wrap(),
+        );
+        return;
+    }
+
+    let include_hours = chapters
+        .iter()
+        .any(|c| c.time.micros() >= 3_600_i64 * 1_000_000);
+
+    egui::ScrollArea::vertical()
+        .id_salt("clipforge_chapters_list")
+        .max_height(240.0)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for ch in chapters {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let ts = format_chapter_timestamp(ch.time, include_hours);
+                    let ts_btn = ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(ts)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(p.chapter),
+                            )
+                            .fill(p.bg_sunken)
+                            .stroke(Stroke::new(1.0, p.divider)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if ts_btn.clicked() {
+                        actions.push(TimelineAction::JumpChapter(ch.id));
+                    }
+
+                    let editing_this = input
+                        .chapter_edit
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == ch.id);
+                    let mut buf = if editing_this {
+                        input
+                            .chapter_edit
+                            .as_ref()
+                            .map(|(_, s)| s.clone())
+                            .unwrap_or_else(|| ch.title.clone())
+                    } else {
+                        ch.title.clone()
+                    };
+
+                    // Reserve room for the delete button AND the vertical
+                    // scrollbar so the delete button is never covered.
+                    let edit_w = (ui.available_width() - 48.0).max(110.0);
+                    let resp = ui.add_sized(
+                        [edit_w, Metrics::CONTROL_HEIGHT],
+                        egui::TextEdit::singleline(&mut buf)
+                            .align(Align2::LEFT_CENTER)
+                            .font(FontId::proportional(12.5))
+                            .margin(egui::Margin::symmetric(8, 5))
+                            .hint_text(tr("chapter.rename_placeholder")),
+                    );
+
+                    if resp.gained_focus() || (resp.has_focus() && resp.changed()) {
+                        *input.chapter_edit = Some((ch.id, buf.clone()));
+                    } else if editing_this && resp.has_focus() {
+                        if let Some((_, draft)) = input.chapter_edit.as_mut() {
+                            *draft = buf.clone();
+                        }
+                    }
+
+                    let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    if esc {
+                        *input.chapter_edit = None;
+                        resp.surrender_focus();
+                    } else if editing_this && (resp.lost_focus() || enter) {
+                        if let Some((_, draft)) = input.chapter_edit.take() {
+                            let trimmed = draft.trim().to_owned();
+                            if !trimmed.is_empty() && trimmed != ch.title {
+                                actions.push(TimelineAction::RenameChapter {
+                                    id: ch.id,
+                                    title: trimmed,
+                                });
+                            }
+                        }
+                        if enter {
+                            resp.surrender_focus();
+                        }
+                    }
+
+                    let (del_rect, del_resp) =
+                        ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                    let del = del_resp
+                        .on_hover_text(tr("chapter.delete"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if del.hovered() {
+                        ui.painter()
+                            .rect_filled(del_rect, Metrics::RADIUS_XS_C, p.bg_hover);
+                    }
+                    ui.painter().text(
+                        del_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "×",
+                        FontId::proportional(14.0),
+                        if del.hovered() { p.error } else { p.text_muted },
+                    );
+                    if del.clicked() {
+                        if editing_this {
+                            *input.chapter_edit = None;
+                        }
+                        actions.push(TimelineAction::DeleteChapter(ch.id));
+                    }
+                    ui.add_space(12.0);
+                });
+            }
+        });
+
+    if chapters.len() >= 2 {
+        ui.separator();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(tr("chapter.clear"))
+                            .size(11.5)
+                            .color(p.error),
+                    )
+                    .frame(false),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                *input.chapter_edit = None;
+                actions.push(TimelineAction::ClearChapters);
+            }
+        });
+    }
 }
 
 /// Toolbar-style icon button: icon when available, first label char otherwise.
@@ -928,6 +1258,159 @@ fn draw_empty_hint(
     );
 }
 
+fn draw_and_interact_chapters(
+    ui: &mut Ui,
+    p: &Palette,
+    ruler: Rect,
+    view: &TimelineView,
+    input: &mut TimelineInput<'_>,
+    actions: &mut Vec<TimelineAction>,
+) -> bool {
+    if input.project.chapters.is_empty() {
+        return false;
+    }
+
+    let body_left = ruler.left();
+    let chapters = &input.project.chapters;
+    let include_hours = chapters
+        .iter()
+        .any(|c| c.time.micros() >= 3_600_i64 * 1_000_000);
+
+    let mut any_pin_interacted = false;
+    let press_pos = ui.input(|i| i.pointer.press_origin().or(i.pointer.latest_pos()));
+
+    for ch in chapters {
+        let time = input
+            .chapter_drag
+            .filter(|d| d.id == ch.id)
+            .map(|d| d.preview_at)
+            .unwrap_or(ch.time);
+        let x = body_left + view.time_to_x(time);
+        if x < ruler.left() - 6.0 || x > ruler.right() + 6.0 {
+            continue;
+        }
+
+        let pin_rect = Rect::from_center_size(pos2(x, ruler.bottom() - 6.5), vec2(14.0, 13.0));
+        if press_pos.is_some_and(|pos| pin_rect.contains(pos)) {
+            any_pin_interacted = true;
+        }
+
+        let pin = ui.interact(
+            pin_rect,
+            ui.scope_id().with(("chapter_pin", ch.id.0)),
+            Sense::click_and_drag(),
+        );
+        let is_dragged = input.chapter_drag.is_some_and(|d| d.id == ch.id);
+        let highlighted = pin.hovered() || is_dragged;
+
+        if pin.hovered() {
+            ui.ctx().set_cursor_icon(if is_dragged {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::PointingHand
+            });
+        }
+
+        // Compact diamond pin anchored to the bottom edge of the ruler.
+        let half = if highlighted { 4.5 } else { 3.8 };
+        let cy = ruler.bottom() - 5.0;
+        let pin_shape = vec![
+            pos2(x, cy - half),
+            pos2(x + half, cy),
+            pos2(x, ruler.bottom() + 0.5),
+            pos2(x - half, cy),
+        ];
+        ui.painter().add(egui::Shape::convex_polygon(
+            pin_shape,
+            p.chapter,
+            Stroke::NONE,
+        ));
+
+        let ts = format_chapter_timestamp(time, include_hours);
+        let tip = format!("{ts} · {}\n{}", ch.title, tr("chapter.marker_hint"));
+        let pin = pin.on_hover_text(tip);
+
+        if pin.drag_started_by(egui::PointerButton::Primary) && input.drag.is_none() {
+            any_pin_interacted = true;
+            actions.push(TimelineAction::ChapterDragStarted { id: ch.id });
+        } else if pin.clicked_by(egui::PointerButton::Primary) && input.chapter_drag.is_none() {
+            any_pin_interacted = true;
+            actions.push(TimelineAction::JumpChapter(ch.id));
+        }
+
+        // Right-click inline edit popover right on the marker.
+        egui::Popup::context_menu(&pin)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(210.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(
+                    egui::RichText::new(format!("{ts} · {}", tr("chapter.title")))
+                        .monospace()
+                        .size(11.0)
+                        .color(p.chapter),
+                );
+                let editing_this = input
+                    .chapter_edit
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == ch.id);
+                let mut buf = if editing_this {
+                    input
+                        .chapter_edit
+                        .as_ref()
+                        .map(|(_, s)| s.clone())
+                        .unwrap_or_else(|| ch.title.clone())
+                } else {
+                    ch.title.clone()
+                };
+                let resp = ui.add_sized(
+                    [200.0, Metrics::CONTROL_HEIGHT],
+                    egui::TextEdit::singleline(&mut buf)
+                        .align(Align2::LEFT_CENTER)
+                        .font(FontId::proportional(12.5))
+                        .margin(egui::Margin::symmetric(8, 5))
+                        .hint_text(tr("chapter.rename_placeholder")),
+                );
+                if resp.gained_focus() || (resp.has_focus() && resp.changed()) {
+                    *input.chapter_edit = Some((ch.id, buf.clone()));
+                } else if editing_this && resp.has_focus() {
+                    if let Some((_, draft)) = input.chapter_edit.as_mut() {
+                        *draft = buf.clone();
+                    }
+                }
+                let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if editing_this && (resp.lost_focus() || enter) {
+                    if let Some((_, draft)) = input.chapter_edit.take() {
+                        let trimmed = draft.trim().to_owned();
+                        if !trimmed.is_empty() && trimmed != ch.title {
+                            actions.push(TimelineAction::RenameChapter {
+                                id: ch.id,
+                                title: trimmed,
+                            });
+                        }
+                    }
+                    if enter {
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui
+                    .button(egui::RichText::new(tr("chapter.delete")).color(p.error))
+                    .clicked()
+                {
+                    if editing_this {
+                        *input.chapter_edit = None;
+                    }
+                    actions.push(TimelineAction::DeleteChapter(ch.id));
+                    ui.close();
+                }
+            });
+    }
+
+    any_pin_interacted
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_pointer(
     ui: &Ui,
     response: &Response,
@@ -935,14 +1418,51 @@ fn handle_pointer(
     ruler: Rect,
     view: &TimelineView,
     input: &TimelineInput<'_>,
+    chapter_hit: bool,
+    popup_was_open: bool,
     actions: &mut Vec<TimelineAction>,
 ) {
-    // Escape cancels an in-flight drag.
+    // Escape cancels an in-flight clip or chapter drag.
+    if input.chapter_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        actions.push(TimelineAction::ChapterDragCancelled);
+        return;
+    }
     if input.drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         actions.push(TimelineAction::DragCancelled);
         return;
     }
     let body_left = rect.left() + TRACK_HEAD_WIDTH;
+
+    let (just_pressed, pressed_pos, released, pointer_down, live_pos) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.press_origin(),
+            i.pointer.any_released(),
+            i.pointer.primary_down(),
+            i.pointer.latest_pos(),
+        )
+    });
+
+    // --- chapter marker drag lifecycle ----------------------------------
+    if let Some(ch_drag) = input.chapter_drag {
+        if pointer_down || released {
+            if let Some(pos) = live_pos {
+                let x = (pos.x - body_left).max(0.0);
+                let raw = view.x_to_time(x).clamp(Time::ZERO, input.content_end);
+                let candidates =
+                    snap::candidates_for_chapter(input.project, ch_drag.id, input.playhead);
+                let result = snap::snap(raw, &[raw], &candidates, view, snap::SNAP_PX);
+                actions.push(TimelineAction::ChapterDragMoved {
+                    at: result.time.clamp(Time::ZERO, input.content_end),
+                    snap: result,
+                });
+            }
+        }
+        if released {
+            actions.push(TimelineAction::ChapterDragFinished);
+        }
+        return;
+    }
 
     // Clicking or dragging in the ruler scrubs; dragging keeps seeking with
     // fast (keyframe) seeks and the release does the precise seek.
@@ -959,23 +1479,23 @@ fn handle_pointer(
     // (e.g. the timeline panel's resize handle) owns the drag — otherwise
     // resizing the timeline upward moves `ruler_rect` over the old press origin
     // and hijacks the resize gesture into a scrub.
-    let (just_pressed, pressed_pos, released, pointer_down, live_pos) = ui.input(|i| {
-        (
-            i.pointer.primary_pressed(),
-            i.pointer.press_origin(),
-            i.pointer.any_released(),
-            i.pointer.primary_down(),
-            i.pointer.latest_pos(),
-        )
-    });
     let press_pos = pressed_pos.or(live_pos);
     let other_widget_dragging = ui.ctx().dragged_id().is_some_and(|id| id != response.id);
+    // Any open popup (cover menu, chapters list, right-click context menu)
+    // floats above the timeline. Ignore raw pointer presses while a popup is
+    // open so clicking a popup button never starts a phantom scrub or clip drag
+    // underneath (which would otherwise commit an old snapshot on release).
+    let popup_open = popup_was_open || egui::Popup::is_any_open(ui.ctx());
 
-    let started_in_ruler = if other_widget_dragging {
-        false
-    } else {
-        input.scrubbing || (just_pressed && press_pos.is_some_and(|pos| ruler_rect.contains(pos)))
-    };
+    let started_in_ruler =
+        if other_widget_dragging || chapter_hit || (popup_open && !input.scrubbing) {
+            false
+        } else {
+            input.scrubbing
+                || (just_pressed
+                    && response.contains_pointer()
+                    && press_pos.is_some_and(|pos| ruler_rect.contains(pos)))
+        };
 
     if started_in_ruler && pointer_down {
         if let Some(pos) = live_pos {
@@ -1002,7 +1522,7 @@ fn handle_pointer(
     let in_ruler = pointer.is_some_and(|pos| ruler_rect.contains(pos));
 
     // Double-click in the track area fits the project.
-    if response.double_clicked() && !in_ruler {
+    if response.double_clicked() && !in_ruler && !popup_open {
         actions.push(TimelineAction::Fit);
         return;
     }
@@ -1010,9 +1530,11 @@ fn handle_pointer(
     // --- clip drag lifecycle -------------------------------------------
     // Start a drag on the clip under the initial press point.
     let press_in_tracks = !other_widget_dragging
+        && !popup_open
         && !input.scrubbing
         && input.drag.is_none()
         && just_pressed
+        && response.contains_pointer()
         && press_pos
             .is_some_and(|pos| pos.x >= body_left && rect.contains(pos) && pos.y > ruler.bottom());
 
@@ -1076,7 +1598,7 @@ fn handle_pointer(
     }
 
     // A plain click (no drag) selects, or clears the selection.
-    if response.clicked() && !in_ruler && input.drag.is_none() {
+    if response.clicked() && !in_ruler && input.drag.is_none() && !popup_open {
         if let Some(pos) = pointer {
             let x = pos.x - body_left;
             let time = view.x_to_time(x.max(0.0));
@@ -1197,7 +1719,7 @@ fn clip_frame_rate(
         .map(|source| source.info.video.frame_rate)
 }
 
-/// Draws the snap guide line while dragging.
+/// Draws the snap guide line while dragging a clip or chapter marker.
 fn draw_snap_guide(
     p: &Palette,
     painter: &egui::Painter,
@@ -1205,23 +1727,22 @@ fn draw_snap_guide(
     ruler: Rect,
     view: &TimelineView,
     drag: Option<&DragState>,
+    chapter_drag: Option<&ChapterDragState>,
 ) {
-    let Some(drag) = drag else {
+    let (snap, color) = if let Some(snap) = drag.and_then(|d| d.snap).filter(|s| s.is_snapped()) {
+        (snap, p.accent)
+    } else if let Some(snap) = chapter_drag.and_then(|d| d.snap).filter(|s| s.is_snapped()) {
+        (snap, p.chapter)
+    } else {
         return;
     };
-    let Some(snap) = drag.snap else {
-        return;
-    };
-    if !snap.is_snapped() {
-        return;
-    }
 
     let x = rect.left() + TRACK_HEAD_WIDTH + view.time_to_x(snap.time);
     painter.line_segment(
         [pos2(x, ruler.bottom()), pos2(x, rect.bottom() - 4.0)],
-        Stroke::new(1.0, p.accent.gamma_multiply(0.7)),
+        Stroke::new(1.0, color.gamma_multiply(0.7)),
     );
-    painter.circle_filled(pos2(x, ruler.bottom()), 3.0, p.accent);
+    painter.circle_filled(pos2(x, ruler.bottom()), 3.0, color);
 }
 
 /// Marks seams between grouped clips so "merged but not really merged" reads
@@ -1261,13 +1782,74 @@ fn draw_seams(
     }
 }
 
+fn handle_timeline_context_menu(
+    ui: &Ui,
+    response: &Response,
+    ruler: Rect,
+    view: &TimelineView,
+    input: &TimelineInput<'_>,
+    actions: &mut Vec<TimelineAction>,
+) {
+    if input.project.sources.is_empty() {
+        return;
+    }
+
+    let click_time_id = ui.scope_id().with("timeline_ctx_time");
+    if response.secondary_clicked() {
+        let clicked = ui
+            .input(|i| i.pointer.interact_pos())
+            .filter(|pos| pos.x >= ruler.left() && pos.x <= ruler.right())
+            .map(|pos| {
+                let x = (pos.x - ruler.left()).max(0.0);
+                let playhead_x = view.time_to_x(input.playhead);
+                let near_playhead = (x - playhead_x).abs() <= 14.0;
+                let at = view.x_to_time(x).clamp(Time::ZERO, input.content_end);
+                (at, near_playhead)
+            });
+        ui.data_mut(|d| {
+            if let Some(val) = clicked {
+                d.insert_temp(click_time_id, val);
+            } else {
+                d.remove::<(Time, bool)>(click_time_id);
+            }
+        });
+    }
+
+    let has_clips = input
+        .project
+        .video_track()
+        .is_some_and(|t| !t.clips.is_empty());
+    let include_hours = input.content_end.micros() >= 3_600_i64 * 1_000_000;
+
+    egui::Popup::context_menu(response).show(|ui| {
+        ui.set_min_width(180.0);
+        let clicked = ui.data(|d| d.get_temp::<(Time, bool)>(click_time_id));
+        if let Some((at, false)) = clicked {
+            let ts = format_chapter_timestamp(at, include_hours);
+            let label = tr("chapter.add_here").replace("{}", &ts);
+            if ui.button(label).clicked() {
+                actions.push(TimelineAction::AddChapterAt(at));
+                ui.close();
+            }
+        }
+        if ui.button(tr("chapter.add_hint")).clicked() {
+            actions.push(TimelineAction::AddChapter);
+            ui.close();
+        }
+        if has_clips && ui.button(tr("chapter.from_clips")).clicked() {
+            actions.push(TimelineAction::ChaptersFromClips);
+            ui.close();
+        }
+    });
+}
+
 fn handle_wheel(
     ui: &Ui,
     response: &Response,
     view: &TimelineView,
     actions: &mut Vec<TimelineAction>,
 ) {
-    if !response.hovered() {
+    if !response.hovered() || egui::Popup::is_any_open(ui.ctx()) {
         return;
     }
 

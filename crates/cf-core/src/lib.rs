@@ -11,10 +11,10 @@ pub mod time;
 pub mod version;
 
 pub use domain::{
-    Clip, ClipId, EditError, History, MediaSource, MergeOutcome, Project, SourceId, Track, TrackId,
-    TrackKind, TrimEdge,
+    format_chapter_timestamp, format_chapters_text, Chapter, ChapterId, Clip, ClipId, EditError,
+    History, MediaSource, MergeOutcome, Project, SourceId, Track, TrackId, TrackKind, TrimEdge,
 };
 pub use error::CoreError;
-pub use media::{FfmpegInstall, KeyframeIndex, MediaInfo};
+pub use media::{FfmpegInstall, KeyframeIndex, MediaInfo, SourceChapter};
 pub use prefs::{CaptureFormat, Locale, Preferences, PreviewQuality, ThemeMode};
 pub use time::{FrameRate, Time, TimeRange};

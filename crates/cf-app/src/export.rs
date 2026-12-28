@@ -20,9 +20,10 @@
 
 use crate::cover::Attachment;
 use cf_core::media::export::{
-    build_lossless_command, build_precise_command, build_precise_command_for, cleanup_temp,
-    container_for, finalize_output, temp_path, GraphStreams, LosslessPlan, PrecisePlan,
-    PreciseSettings, Segment, SmartCutPlan, TimelinePiece, VideoCodecChoice,
+    build_lossless_command_with_chapters, build_precise_command_for,
+    build_precise_command_with_chapters, cleanup_temp, container_for, finalize_output, temp_path,
+    write_ffmetadata_file, ExportChapter, GraphStreams, LosslessPlan, PrecisePlan, PreciseSettings,
+    Segment, SmartCutPlan, TimelinePiece, VideoCodecChoice,
 };
 use cf_core::media::ffmpeg::{hidden_command, FfmpegInstall};
 use cf_core::media::progress::{percent, stderr_summary, ProgressParser};
@@ -132,7 +133,12 @@ pub struct ExportWorker {
 
 impl ExportWorker {
     /// Starts a job. Returns immediately; poll `drain` for progress.
-    pub fn start(job: ExportJob, cover: Option<Attachment>, ctx: egui::Context) -> Self {
+    pub fn start(
+        job: ExportJob,
+        cover: Option<Attachment>,
+        chapters: Vec<ExportChapter>,
+        ctx: egui::Context,
+    ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let separate_cover_pass = cover.is_some()
             && !matches!(
@@ -147,7 +153,7 @@ impl ExportWorker {
 
         std::thread::Builder::new()
             .name("clipforge-export".to_owned())
-            .spawn(move || run_job(job, cover, cancel_flag, tx, ctx))
+            .spawn(move || run_job(job, cover, chapters, cancel_flag, tx, ctx))
             .expect("spawning the export worker");
 
         Self {
@@ -224,6 +230,7 @@ pub struct ExportDrained {
 fn run_job(
     job: ExportJob,
     cover: Option<Attachment>,
+    chapters: Vec<ExportChapter>,
     cancel: Arc<AtomicBool>,
     events: Sender<ExportEvent>,
     ctx: egui::Context,
@@ -245,6 +252,35 @@ fn run_job(
             }
         }
     }
+
+    let (_chapters_dir, chapters_meta) = if !chapters.is_empty() {
+        match tempfile::Builder::new().prefix("cf-chapters-").tempdir() {
+            Ok(dir) => match write_ffmetadata_file(dir.path(), &chapters) {
+                Ok(path) => (Some(dir), Some(path)),
+                Err(err) => {
+                    fail(
+                        &events,
+                        &ctx,
+                        format!("cannot write chapter metadata: {err}"),
+                        String::new(),
+                    );
+                    return;
+                }
+            },
+            Err(err) => {
+                fail(
+                    &events,
+                    &ctx,
+                    format!("cannot create chapter temp dir: {err}"),
+                    String::new(),
+                );
+                return;
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let chapters_ref = chapters_meta.as_deref();
 
     log::info!("export start: {} => {}", job.label(), output.display());
 
@@ -278,7 +314,13 @@ fn run_job(
         } => {
             // A cover-only edit must not seek, truncate, or transcode the original streams.
             let attachment = cover.take();
-            let cmd = cover_command(&engine, &source, attachment.as_ref(), &temp);
+            let cmd = cover_command(
+                &engine,
+                &source,
+                attachment.as_ref(),
+                Some(chapters_ref),
+                &temp,
+            );
             run_ffmpeg_with_offset(cmd, plan.real_duration, Time::ZERO, &cancel, &events, &ctx)
         }
         ExportJob::LosslessSingle {
@@ -288,7 +330,16 @@ fn run_job(
             has_audio,
             ..
         } => run_lossless_single(
-            &install, &source, &temp, &output, &plan, has_audio, &cancel, &events, &ctx,
+            &install,
+            &source,
+            &temp,
+            &output,
+            &plan,
+            has_audio,
+            chapters_ref,
+            &cancel,
+            &events,
+            &ctx,
         ),
         ExportJob::LosslessConcat {
             install,
@@ -297,7 +348,16 @@ fn run_job(
             total,
             ..
         } => run_lossless_concat(
-            &install, &sources, &segments, total, &temp, &output, &cancel, &events, &ctx,
+            &install,
+            &sources,
+            &segments,
+            total,
+            &temp,
+            &output,
+            chapters_ref,
+            &cancel,
+            &events,
+            &ctx,
         ),
         ExportJob::Precise {
             install,
@@ -312,6 +372,7 @@ fn run_job(
             smart.as_ref(),
             &temp,
             &output,
+            chapters_ref,
             &cancel,
             &events,
             &ctx,
@@ -332,7 +393,7 @@ fn run_job(
                 ctx.request_repaint();
                 final_path = dir.path().join("out.mp4");
                 staging = Some(dir);
-                let cmd = cover_command(&engine, &temp, Some(&attachment), &final_path);
+                let cmd = cover_command(&engine, &temp, Some(&attachment), None, &final_path);
                 result = run_ffmpeg_span(cmd, duration, (0.0, 100.0), &cancel, &events, &ctx);
                 cleanup_temp(&temp);
             }
@@ -378,28 +439,46 @@ fn cover_command(
     install: &FfmpegInstall,
     video: &Path,
     cover: Option<&Attachment>,
+    chapters_override: Option<Option<&Path>>,
     output: &Path,
 ) -> Command {
     let mut cmd = hidden_command(&install.ffmpeg);
     cmd.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(video);
+    let mut next_input = 1usize;
     let map = match cover {
         Some(Attachment::Custom(dir)) => {
             cmd.arg("-i").arg(dir.path().join("cover.jpg"));
-            Some("1:0".to_owned())
+            let idx = next_input;
+            next_input += 1;
+            Some(format!("{idx}:0"))
         }
         Some(Attachment::Original(path, index)) => {
             if path == video {
                 Some(format!("0:{index}"))
             } else {
                 cmd.arg("-i").arg(path);
-                Some(format!("1:{index}"))
+                let idx = next_input;
+                next_input += 1;
+                Some(format!("{idx}:{index}"))
             }
         }
         None => None,
     };
-    cmd.args([
-        "-map", "0:V:0", "-map", "0:a?", "-map", "0:s?", "-map", "0:d?",
-    ]);
+    let chapters_arg = match chapters_override {
+        Some(Some(meta)) => {
+            cmd.args(["-f", "ffmetadata", "-i"]).arg(meta);
+            let idx = next_input;
+            next_input += 1;
+            idx.to_string()
+        }
+        Some(None) => "-1".to_owned(),
+        None => "0".to_owned(),
+    };
+    let _ = next_input;
+    cmd.args(["-map", "0:V:0", "-map", "0:a?", "-map", "0:s?"]);
+    if chapters_override.is_none() {
+        cmd.args(["-map", "0:d?"]);
+    }
     if let Some(spec) = map {
         cmd.args(["-map", &spec, "-disposition:v:1", "attached_pic"]);
     }
@@ -412,7 +491,7 @@ fn cover_command(
         "-map_metadata",
         "0",
         "-map_chapters",
-        "0",
+        &chapters_arg,
         "-c",
         "copy",
         "-f",
@@ -444,11 +523,20 @@ fn run_lossless_single(
     output: &Path,
     plan: &LosslessPlan,
     has_audio: bool,
+    chapters_meta: Option<&Path>,
     cancel: &Arc<AtomicBool>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> JobResult {
-    let command = build_lossless_command(install, source, temp, plan, has_audio, output);
+    let command = build_lossless_command_with_chapters(
+        install,
+        source,
+        temp,
+        plan,
+        has_audio,
+        output,
+        chapters_meta,
+    );
     run_ffmpeg_with_offset(command, plan.real_duration, Time::ZERO, cancel, events, ctx)
 }
 
@@ -460,6 +548,7 @@ fn run_lossless_concat(
     total: Time,
     temp: &Path,
     output: &Path,
+    chapters_meta: Option<&Path>,
     cancel: &Arc<AtomicBool>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
@@ -576,8 +665,14 @@ fn run_lossless_concat(
         "0",
         "-i",
     ])
-    .arg(&list_path)
-    .args([
+    .arg(&list_path);
+    if let Some(meta) = chapters_meta {
+        cmd.args(["-f", "ffmetadata", "-i"]).arg(meta);
+        cmd.args(["-map", "0:v:0", "-map", "0:a?", "-map_chapters", "1"]);
+    } else {
+        cmd.args(["-map_chapters", "-1"]);
+    }
+    cmd.args([
         "-c",
         "copy",
         "-avoid_negative_ts",
@@ -626,6 +721,7 @@ fn run_precise(
     smart: Option<&SmartCutPlan>,
     temp: &Path,
     output: &Path,
+    chapters_meta: Option<&Path>,
     cancel: &Arc<AtomicBool>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
@@ -640,14 +736,32 @@ fn run_precise(
             smart.pieces.len()
         );
         return run_precise_smart(
-            install, sources, plan, smart, container, temp, cancel, events, ctx,
+            install,
+            sources,
+            plan,
+            smart,
+            container,
+            temp,
+            chapters_meta,
+            cancel,
+            events,
+            ctx,
         );
     }
     let chunks = precise_chunk_count(plan, container);
     log::info!("precise export: {} chunk(s) for {}", chunks, plan.duration);
     if chunks > 1 {
         return run_precise_chunked(
-            install, sources, plan, chunks, container, temp, cancel, events, ctx,
+            install,
+            sources,
+            plan,
+            chunks,
+            container,
+            temp,
+            chapters_meta,
+            cancel,
+            events,
+            ctx,
         );
     }
 
@@ -675,7 +789,15 @@ fn run_precise(
             .unwrap_or(false);
     }
 
-    let cmd = match build_precise_command(install, plan, &inputs, temp, output, any_audio) {
+    let cmd = match build_precise_command_with_chapters(
+        install,
+        plan,
+        &inputs,
+        temp,
+        output,
+        any_audio,
+        chapters_meta,
+    ) {
         Ok(cmd) => cmd,
         Err(blocker) => {
             return JobResult::Failed {
@@ -738,6 +860,7 @@ fn run_precise_chunked(
     chunks: usize,
     container: &str,
     temp: &Path,
+    chapters_meta: Option<&Path>,
     cancel: &Arc<AtomicBool>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
@@ -751,7 +874,17 @@ fn run_precise_chunked(
     }
 
     let result = run_precise_chunked_inner(
-        install, sources, plan, chunks, container, &work, temp, cancel, events, ctx,
+        install,
+        sources,
+        plan,
+        chunks,
+        container,
+        &work,
+        temp,
+        chapters_meta,
+        cancel,
+        events,
+        ctx,
     );
     let _ = std::fs::remove_dir_all(&work);
     result
@@ -773,6 +906,7 @@ fn run_precise_chunked_inner(
     container: &str,
     work: &Path,
     temp: &Path,
+    chapters_meta: Option<&Path>,
     cancel: &Arc<AtomicBool>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
@@ -840,7 +974,17 @@ fn run_precise_chunked_inner(
     }
 
     run_parallel_batch(
-        install, sources, plan, pieces, container, work, temp, cancel, events, ctx,
+        install,
+        sources,
+        plan,
+        pieces,
+        container,
+        work,
+        temp,
+        chapters_meta,
+        cancel,
+        events,
+        ctx,
     )
 }
 
@@ -854,6 +998,7 @@ fn run_precise_smart(
     smart: &SmartCutPlan,
     container: &str,
     temp: &Path,
+    chapters_meta: Option<&Path>,
     cancel: &Arc<AtomicBool>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
@@ -867,7 +1012,17 @@ fn run_precise_smart(
     }
 
     let result = run_precise_smart_inner(
-        install, sources, plan, smart, container, &work, temp, cancel, events, ctx,
+        install,
+        sources,
+        plan,
+        smart,
+        container,
+        &work,
+        temp,
+        chapters_meta,
+        cancel,
+        events,
+        ctx,
     );
     let _ = std::fs::remove_dir_all(&work);
     result
@@ -882,6 +1037,7 @@ fn run_precise_smart_inner(
     container: &str,
     work: &Path,
     temp: &Path,
+    chapters_meta: Option<&Path>,
     cancel: &Arc<AtomicBool>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
@@ -979,7 +1135,17 @@ fn run_precise_smart_inner(
     }
 
     run_parallel_batch(
-        install, sources, plan, pieces, container, work, temp, cancel, events, ctx,
+        install,
+        sources,
+        plan,
+        pieces,
+        container,
+        work,
+        temp,
+        chapters_meta,
+        cancel,
+        events,
+        ctx,
     )
 }
 
@@ -1030,6 +1196,7 @@ fn run_parallel_batch(
     container: &str,
     work: &Path,
     temp: &Path,
+    chapters_meta: Option<&Path>,
     cancel: &Arc<AtomicBool>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
@@ -1208,11 +1375,27 @@ fn run_parallel_batch(
         "-i",
     ])
     .arg(&list_path);
+    let mut next_input = 1usize;
     if audio_ready {
         cmd.arg("-i").arg(&audio_path);
+        next_input += 1;
+    }
+    let chapters_input = chapters_meta.map(|meta| {
+        cmd.args(["-f", "ffmetadata", "-i"]).arg(meta);
+        let idx = next_input;
+        next_input += 1;
+        idx
+    });
+    let _ = next_input;
+    if audio_ready {
         cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
     } else {
         cmd.args(["-map", "0:v:0"]);
+    }
+    if let Some(idx) = chapters_input {
+        cmd.args(["-map_chapters", &idx.to_string()]);
+    } else {
+        cmd.args(["-map_chapters", "-1"]);
     }
     cmd.args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
     cmd.args(["-progress", "pipe:1", "-nostats"]);
@@ -1732,6 +1915,7 @@ mod tests {
             run_job(
                 job,
                 attachment,
+                Vec::new(),
                 Arc::new(AtomicBool::new(false)),
                 tx,
                 egui::Context::default(),
@@ -1820,5 +2004,143 @@ mod tests {
         // TS chunks cannot carry VP9, and webm is out of scope.
         assert_eq!(chunk_count_for(32, long, VideoCodecChoice::Vp9, "webm"), 1);
         assert_eq!(chunk_count_for(32, long, VideoCodecChoice::H264, "webm"), 1);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg"]
+    fn chapter_metadata_roundtrips_through_lossless_and_precise_exports() {
+        use cf_core::media::{discover, keyframes, probe};
+        let (install, _) = discover(None).expect("FFmpeg must be installed");
+        let engine = Arc::new(install);
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/media/sample_h264.mp4");
+        let info = probe::probe(&engine, &fixture).unwrap();
+        let kf = keyframes::probe(&engine, &fixture).unwrap();
+        let mut project = cf_core::Project::empty();
+        let src_id = project.alloc_source_id();
+        let clip_id = project.add_source(cf_core::MediaSource::new(src_id, info, kf));
+
+        let chapters = vec![
+            ExportChapter {
+                start: Time::ZERO,
+                end: Time::from_secs(1.5),
+                title: "开场 Intro".into(),
+            },
+            ExportChapter {
+                start: Time::from_secs(1.5),
+                end: Time::from_secs(4.0),
+                title: "核心部分 Part 2".into(),
+            },
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let clip = project.clip(clip_id).unwrap().clip.clone();
+        let source = &project.sources[0];
+
+        // 1. Lossless single MP4 (whole_mp4 = true, cover_command path)
+        let out_whole = dir.path().join("whole.mp4");
+        let plan_whole =
+            cf_core::media::export::plan_lossless(&clip, source, &source.keyframes, &out_whole);
+        let (tx, rx) = mpsc::channel();
+        run_job(
+            ExportJob::LosslessSingle {
+                label: "whole".into(),
+                install: engine.clone(),
+                source: fixture.clone(),
+                whole_mp4: true,
+                output: out_whole.clone(),
+                plan: plan_whole,
+                has_audio: true,
+            },
+            None,
+            chapters.clone(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            egui::Context::default(),
+        );
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(events.last(), Some(ExportEvent::Succeeded { .. })),
+            "whole_mp4 export failed: {events:?}"
+        );
+        let probed = probe::probe(&engine, &out_whole).unwrap();
+        assert_eq!(
+            probed.chapters.len(),
+            2,
+            "whole_mp4 chapters: {:?}",
+            probed.chapters
+        );
+        assert_eq!(probed.chapters[0].title, "开场 Intro");
+        assert_eq!(probed.chapters[1].title, "核心部分 Part 2");
+
+        // 2. Lossless single MKV (build_lossless_command_with_chapters path)
+        let out_mkv = dir.path().join("lossless.mkv");
+        let plan_mkv =
+            cf_core::media::export::plan_lossless(&clip, source, &source.keyframes, &out_mkv);
+        let (tx, rx) = mpsc::channel();
+        run_job(
+            ExportJob::LosslessSingle {
+                label: "mkv".into(),
+                install: engine.clone(),
+                source: fixture.clone(),
+                whole_mp4: false,
+                output: out_mkv.clone(),
+                plan: plan_mkv,
+                has_audio: true,
+            },
+            None,
+            chapters.clone(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            egui::Context::default(),
+        );
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(events.last(), Some(ExportEvent::Succeeded { .. })),
+            "lossless mkv export failed: {events:?}"
+        );
+        let probed_mkv = probe::probe(&engine, &out_mkv).unwrap();
+        assert_eq!(probed_mkv.chapters.len(), 2);
+        assert_eq!(probed_mkv.chapters[0].title, "开场 Intro");
+        assert_eq!(probed_mkv.chapters[1].title, "核心部分 Part 2");
+
+        // 3. Precise single-pass MP4 (build_precise_command_with_chapters path)
+        let out_precise = dir.path().join("precise.mp4");
+        let settings = PreciseSettings::for_container("mp4", &engine);
+        let precise_plan = cf_core::media::export::plan_precise(
+            &project,
+            Time::ZERO,
+            project.duration(),
+            settings,
+        );
+        let (tx, rx) = mpsc::channel();
+        run_job(
+            ExportJob::Precise {
+                label: "precise".into(),
+                install: engine.clone(),
+                sources: vec![JobSource {
+                    id: src_id,
+                    path: fixture.clone(),
+                    has_audio: true,
+                }],
+                output: out_precise.clone(),
+                plan: precise_plan,
+                smart: None,
+            },
+            None,
+            chapters,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            egui::Context::default(),
+        );
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(events.last(), Some(ExportEvent::Succeeded { .. })),
+            "precise mp4 export failed: {events:?}"
+        );
+        let probed_precise = probe::probe(&engine, &out_precise).unwrap();
+        assert_eq!(probed_precise.chapters.len(), 2);
+        assert_eq!(probed_precise.chapters[0].title, "开场 Intro");
+        assert_eq!(probed_precise.chapters[1].title, "核心部分 Part 2");
     }
 }

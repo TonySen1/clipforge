@@ -91,6 +91,12 @@ const DYNAMIC_KEYS: &[&str] = &[
     "edit.trim",
     "edit.delete",
     "edit.merge",
+    "edit.chapter_add",
+    "edit.chapter_rename",
+    "edit.chapter_move",
+    "edit.chapter_delete",
+    "edit.chapter_clear",
+    "edit.chapter_generate",
     // ExportMode
     "export.mode_lossless",
     "export.mode_precise",

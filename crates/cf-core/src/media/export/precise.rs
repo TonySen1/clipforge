@@ -785,9 +785,31 @@ pub fn build_precise_command(
     output_for_container: &Path,
     has_audio_anywhere: bool,
 ) -> Result<Command, ExportBlocker> {
+    build_precise_command_with_chapters(
+        install,
+        plan,
+        segment_inputs,
+        temp_output,
+        output_for_container,
+        has_audio_anywhere,
+        None,
+    )
+}
+
+/// Builds the full `ffmpeg` command for a precise export, optionally embedding
+/// chapters from an `ffmetadata` file.
+pub fn build_precise_command_with_chapters(
+    install: &FfmpegInstall,
+    plan: &PrecisePlan,
+    segment_inputs: &[PathBuf],
+    temp_output: &Path,
+    output_for_container: &Path,
+    has_audio_anywhere: bool,
+    chapters_meta: Option<&Path>,
+) -> Result<Command, ExportBlocker> {
     let container = super::container_for(output_for_container)
         .ok_or_else(|| ExportBlocker::UnsupportedContainer("unknown container".to_owned()))?;
-    build_precise_command_for(
+    build_precise_command_inner(
         install,
         plan,
         segment_inputs,
@@ -795,6 +817,7 @@ pub fn build_precise_command(
         container,
         has_audio_anywhere,
         GraphStreams::Both,
+        chapters_meta,
     )
 }
 
@@ -813,6 +836,29 @@ pub fn build_precise_command_for(
     has_audio_anywhere: bool,
     streams: GraphStreams,
 ) -> Result<Command, ExportBlocker> {
+    build_precise_command_inner(
+        install,
+        plan,
+        segment_inputs,
+        temp_output,
+        container,
+        has_audio_anywhere,
+        streams,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_precise_command_inner(
+    install: &FfmpegInstall,
+    plan: &PrecisePlan,
+    segment_inputs: &[PathBuf],
+    temp_output: &Path,
+    container: &str,
+    has_audio_anywhere: bool,
+    streams: GraphStreams,
+    chapters_meta: Option<&Path>,
+) -> Result<Command, ExportBlocker> {
     let encoder =
         if streams == GraphStreams::AudioOnly {
             None
@@ -828,10 +874,12 @@ pub fn build_precise_command_for(
     // Seek each input to its in point. Without this the trim filter decodes
     // the entire prefix of every source before the cut, which dominates export
     // time for clips taken from late in a long recording.
+    let mut input_count = 0usize;
     for (segment, path) in plan.segments().iter().zip(segment_inputs.iter()) {
         cmd.arg("-ss")
             .arg(format!("{:.6}", segment.source_in.as_secs_f64()));
         cmd.arg("-i").arg(path);
+        input_count += 1;
     }
 
     // Gap synthesis needs a silent-audio template if any segment lacks audio.
@@ -839,14 +887,35 @@ pub fn build_precise_command_for(
         let needs_silence = plan.has_gaps() || !has_audio_anywhere;
         if needs_silence {
             cmd.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
+            input_count += 1;
         }
     }
+
+    let chapters_input = if streams == GraphStreams::Both {
+        chapters_meta.map(|meta| {
+            cmd.args(["-f", "ffmetadata", "-i"]).arg(meta);
+            let idx = input_count;
+            input_count += 1;
+            idx
+        })
+    } else {
+        None
+    };
+    let _ = input_count;
 
     let graph = build_filter_graph_with(plan, streams);
     cmd.args(["-filter_complex", &graph]);
     match streams {
         GraphStreams::Both => {
             cmd.args(["-map", "[vout]", "-map", "[aout]"]);
+            match chapters_input {
+                Some(idx) => {
+                    cmd.args(["-map_chapters", &idx.to_string()]);
+                }
+                None => {
+                    cmd.args(["-map_chapters", "-1"]);
+                }
+            }
         }
         GraphStreams::VideoOnly => {
             cmd.args(["-map", "[vout]", "-an"]);

@@ -81,6 +81,7 @@ pub struct ExportDialogState<'a> {
     pub smart: &'a mut bool,
     pub smart_hint: &'a str,
     pub cover_hint: Option<&'a str>,
+    pub chapters_hint: Option<&'a str>,
     pub cover_busy: bool,
     pub mode: ExportMode,
     pub plan: Option<&'a LosslessPlan>,
@@ -251,6 +252,10 @@ fn setup_body(
             });
         }
         if let Some(hint) = state.cover_hint {
+            row_divider(ui, p);
+            ui.label(RichText::new(hint).color(p.text_secondary).size(12.0));
+        }
+        if let Some(hint) = state.chapters_hint {
             row_divider(ui, p);
             ui.label(RichText::new(hint).color(p.text_secondary).size(12.0));
         }

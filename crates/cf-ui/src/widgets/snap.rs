@@ -7,7 +7,7 @@
 use crate::widgets::timeline_view::TimelineView;
 use cf_core::domain::Project;
 use cf_core::time::Time;
-use cf_core::{ClipId, FrameRate};
+use cf_core::{ChapterId, ClipId, FrameRate};
 
 /// What the pointer snapped onto, for drawing a guide and a hint label.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -18,6 +18,8 @@ pub enum SnapKind {
     Playhead,
     /// A clip edge.
     ClipEdge,
+    /// A chapter marker.
+    Chapter,
     /// A whole frame boundary.
     Frame,
 }
@@ -56,17 +58,43 @@ pub fn candidates(
     exclude: Option<ClipId>,
     playhead: Time,
 ) -> Vec<(Time, SnapKind)> {
+    candidates_with_exclusions(project, exclude, None, playhead)
+}
+
+/// Builds the snap candidate list for dragging a chapter marker, excluding
+/// that chapter itself so it does not pin in place.
+pub fn candidates_for_chapter(
+    project: &Project,
+    exclude: ChapterId,
+    playhead: Time,
+) -> Vec<(Time, SnapKind)> {
+    candidates_with_exclusions(project, None, Some(exclude), playhead)
+}
+
+fn candidates_with_exclusions(
+    project: &Project,
+    exclude_clip: Option<ClipId>,
+    exclude_chapter: Option<ChapterId>,
+    playhead: Time,
+) -> Vec<(Time, SnapKind)> {
     let mut out = vec![
         (Time::ZERO, SnapKind::Origin),
         (playhead, SnapKind::Playhead),
     ];
 
     for entry in project.clips() {
-        if Some(entry.clip.id) == exclude {
+        if Some(entry.clip.id) == exclude_clip {
             continue;
         }
         out.push((entry.clip.timeline_start, SnapKind::ClipEdge));
         out.push((entry.clip.timeline_end(), SnapKind::ClipEdge));
+    }
+
+    for chapter in &project.chapters {
+        if Some(chapter.id) == exclude_chapter {
+            continue;
+        }
+        out.push((chapter.time, SnapKind::Chapter));
     }
 
     out
@@ -328,5 +356,31 @@ mod tests {
         assert!(candidates
             .iter()
             .any(|(t, kind)| *t == Time::from_secs(2.5) && *kind == SnapKind::Playhead));
+    }
+
+    #[test]
+    fn chapters_are_snap_targets_and_self_excluded_when_dragging_chapter() {
+        let mut proj = project(&[10.0]);
+        let ch1 = proj.add_chapter(Time::from_secs(3.0), "One".into());
+        let _ch2 = proj.add_chapter(Time::from_secs(6.0), "Two".into());
+
+        let all = candidates(&proj, None, Time::ZERO);
+        let result = snap(
+            Time::from_secs(3.04),
+            &[Time::from_secs(3.04)],
+            &all,
+            &view(),
+            SNAP_PX,
+        );
+        assert_eq!(result.time, Time::from_secs(3.0));
+        assert_eq!(result.kind, Some(SnapKind::Chapter));
+
+        let drag_ch1 = candidates_for_chapter(&proj, ch1, Time::ZERO);
+        assert!(!drag_ch1
+            .iter()
+            .any(|(t, k)| *t == Time::from_secs(3.0) && *k == SnapKind::Chapter));
+        assert!(drag_ch1
+            .iter()
+            .any(|(t, k)| *t == Time::from_secs(6.0) && *k == SnapKind::Chapter));
     }
 }

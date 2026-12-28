@@ -13,19 +13,23 @@
 //! app layer's job (`cf-app/src/export.rs`), so this module stays testable
 //! without spawning processes.
 
+pub mod chapters;
 pub mod compat;
 pub mod lossless;
 pub mod precise;
 
+pub use chapters::{
+    format_ffmetadata, resolve_export_chapters, write_ffmetadata_file, ExportChapter,
+};
 pub use compat::{check_compat, CompatIssue, CompatReport};
 pub use lossless::{
-    build_lossless_command, container_for, finalize_output, plan_lossless, resolve, same_file,
-    validate_output, LosslessPlan, LosslessRequest,
+    build_lossless_command, build_lossless_command_with_chapters, container_for, finalize_output,
+    plan_lossless, resolve, same_file, validate_output, LosslessPlan, LosslessRequest,
 };
 pub use precise::{
     analyze_smart_cut, build_filter_graph_with, build_precise_command, build_precise_command_for,
-    plan_precise, plan_smart_cut, EncoderSpeed, GraphStreams, PrecisePlan, PreciseSettings,
-    SmartCutPlan, SmartPiece, SmartSource, VideoCodecChoice,
+    build_precise_command_with_chapters, plan_precise, plan_smart_cut, EncoderSpeed, GraphStreams,
+    PrecisePlan, PreciseSettings, SmartCutPlan, SmartPiece, SmartSource, VideoCodecChoice,
 };
 
 use crate::domain::Project;

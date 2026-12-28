@@ -73,6 +73,7 @@ pub struct Palette {
     pub clip_audio: Color32,
     pub clip_selected: Color32,
     pub playhead: Color32,
+    pub chapter: Color32,
 
     pub warning: Color32,
     pub error: Color32,
@@ -128,6 +129,7 @@ impl Palette {
         clip_audio: Color32::from_rgb(0xC3, 0xEA, 0xE0),
         clip_selected: Color32::from_rgb(0x2F, 0x72, 0xDE),
         playhead: Color32::from_rgb(0xE0, 0x44, 0x3E),
+        chapter: Color32::from_rgb(0xD9, 0x77, 0x06),
         warning: Color32::from_rgb(0xB2, 0x6A, 0x00),
         error: Color32::from_rgb(0xC6, 0x28, 0x28),
         success: Color32::from_rgb(0x2E, 0x7D, 0x32),
@@ -173,6 +175,7 @@ impl Palette {
         clip_audio: Color32::from_rgb(0x1B, 0x42, 0x3B),
         clip_selected: Color32::from_rgb(0x5B, 0x9B, 0xFF),
         playhead: Color32::from_rgb(0xF0, 0x52, 0x52),
+        chapter: Color32::from_rgb(0xF5, 0x9E, 0x0B),
         warning: Color32::from_rgb(0xE5, 0xA9, 0x3B),
         error: Color32::from_rgb(0xF0, 0x64, 0x64),
         success: Color32::from_rgb(0x46, 0xC4, 0x78),

@@ -119,6 +119,9 @@ status:
   captured: 截图已保存
   capture_failed: 截图失败
   capture_no_frame: 播放头位置没有画面
+  chapter_added: 已添加章节
+  chapters_generated: "已按片段生成 {} 个章节"
+  chapters_copied: "已复制 {} 条章节时间轴"
 
 media:
   sources: 媒体
@@ -133,6 +136,7 @@ media:
   video_codec: 视频编码
   audio_codec: 音频编码
   keyframes: 关键帧
+  chapters: 章节
   container: 容器
   size: 文件大小
   bit_rate: 码率
@@ -157,6 +161,12 @@ edit:
   trim: 裁剪片段
   delete: 删除片段
   merge: 合并片段
+  chapter_add: 添加章节
+  chapter_rename: 重命名章节
+  chapter_move: 移动章节
+  chapter_delete: 删除章节
+  chapter_clear: 清空章节
+  chapter_generate: 按片段生成章节
   select_first: 请先选择一个片段
   no_neighbour: 没有可合并的相邻片段
   nothing_to_undo: 没有可撤销的操作
@@ -283,3 +293,21 @@ cover:
   busy: "正在准备封面，请稍候…"
   embed: "将嵌入 MP4 封面。资源管理器的显示效果取决于系统。"
   skip: "当前格式不会写入封面，请选择 MP4。"
+
+chapter:
+  title: 章节
+  add: 添加章节
+  add_hint: 在播放头处添加章节（C）
+  add_here: "在此处添加章节（{}）"
+  list_hint: 管理章节标记
+  empty: 暂无章节。按 C 键或点击“+”在当前位置添加。
+  default_name: 章节
+  from_clips: 按片段生成
+  from_clips_hint: 在每个视频片段起点生成章节标记
+  copy_text: 复制时间轴
+  copy_text_hint: 复制“00:00 标题”格式，可直接粘贴到 B 站 / YouTube 简介
+  clear: 清空全部
+  delete: 删除章节
+  rename_placeholder: 输入章节名称
+  marker_hint: "单击跳转 · 拖动改位置 · 右键编辑"
+  export_embed: "将写入 {} 个章节标记到导出文件。"

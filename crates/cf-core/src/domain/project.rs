@@ -4,6 +4,7 @@
 //! and locale live in `Preferences` because they are application settings, not
 //! document state.
 
+use crate::domain::chapter::{Chapter, ChapterId};
 use crate::domain::clip::{Clip, ClipId, Track, TrackId, TrackKind};
 use crate::domain::{MediaSource, SourceId};
 use crate::time::{Time, TimeRange};
@@ -21,11 +22,13 @@ pub struct ClipRef<'a> {
 pub struct Project {
     pub sources: Vec<MediaSource>,
     pub tracks: Vec<Track>,
+    pub chapters: Vec<Chapter>,
     pub playhead: Time,
     next_clip_id: u64,
     next_track_id: u64,
     next_source_id: u64,
     next_group_id: u64,
+    next_chapter_id: u64,
 }
 
 // `MediaSource` holds `Arc<MediaInfo>` and `Arc<KeyframeIndex>`, neither of
@@ -34,6 +37,7 @@ pub struct Project {
 impl PartialEq for Project {
     fn eq(&self, other: &Self) -> bool {
         self.tracks == other.tracks
+            && self.chapters == other.chapters
             && self.playhead == other.playhead
             && self.sources.len() == other.sources.len()
     }
@@ -48,11 +52,13 @@ impl Project {
         let mut project = Self {
             sources: Vec::new(),
             tracks: Vec::new(),
+            chapters: Vec::new(),
             playhead: Time::ZERO,
             next_clip_id: 1,
             next_track_id: 1,
             next_source_id: 1,
             next_group_id: 1,
+            next_chapter_id: 1,
         };
 
         let video = project.alloc_track(TrackKind::Video, 1);
@@ -88,12 +94,20 @@ impl Project {
         id
     }
 
+    pub fn alloc_chapter_id(&mut self) -> ChapterId {
+        let id = ChapterId(self.next_chapter_id);
+        self.next_chapter_id += 1;
+        id
+    }
+
     /// Registers an imported source and appends a clip for it at the end of
     /// the video track.
     pub fn add_source(&mut self, source: MediaSource) -> ClipId {
         let source_id = source.id;
         let name = source.display_name();
         let duration = source.duration;
+        let source_chapters = source.info.chapters.clone();
+        let timeline_start = self.video_track().map(Track::end).unwrap_or(Time::ZERO);
         self.sources.push(source);
 
         let clip_id = ClipId(self.next_clip_id);
@@ -103,13 +117,25 @@ impl Project {
             source_id,
             source_in: Time::ZERO,
             source_out: duration,
-            timeline_start: self.video_track().map(Track::end).unwrap_or(Time::ZERO),
+            timeline_start,
             group: None,
             name,
         };
 
         if let Some(track) = self.video_track_mut() {
             track.insert(clip);
+        }
+
+        for (index, ch) in source_chapters.into_iter().enumerate() {
+            if ch.start >= duration {
+                continue;
+            }
+            let title = if ch.title.trim().is_empty() {
+                format!("Chapter {}", index + 1)
+            } else {
+                ch.title
+            };
+            self.add_chapter(timeline_start.saturating_add(ch.start), title);
         }
 
         clip_id
@@ -220,6 +246,15 @@ impl Project {
             }
         }
 
+        if self.sources.is_empty() {
+            self.chapters.clear();
+        } else {
+            let max_end = self.duration();
+            for ch in &mut self.chapters {
+                ch.time = ch.time.clamp(Time::ZERO, max_end);
+            }
+            self.sort_chapters();
+        }
         self.set_playhead(self.playhead);
         true
     }
@@ -231,6 +266,16 @@ impl Project {
     /// Clips keep their source in/out points, so nothing is trimmed.
     pub fn without_gaps(&self) -> Self {
         let mut out = self.clone();
+        // Record the old -> new span mapping on the video track before moving
+        // clips so chapter markers stay aligned with their scenes.
+        let mut spans: Vec<(Time, Time, Time)> = Vec::new();
+        if let Some(video) = self.video_track() {
+            let mut cursor = Time::ZERO;
+            for clip in &video.clips {
+                spans.push((clip.timeline_start, clip.timeline_end(), cursor));
+                cursor = cursor.saturating_add(clip.duration());
+            }
+        }
         for track in &mut out.tracks {
             let mut cursor = Time::ZERO;
             for clip in &mut track.clips {
@@ -238,7 +283,102 @@ impl Project {
                 cursor = clip.timeline_end();
             }
         }
+        let packed_end = out.duration();
+        for ch in &mut out.chapters {
+            ch.time = remap_without_gaps(ch.time, &spans, packed_end);
+        }
+        out.sort_chapters();
         out
+    }
+
+    pub fn chapter(&self, id: ChapterId) -> Option<&Chapter> {
+        self.chapters.iter().find(|c| c.id == id)
+    }
+
+    /// Adds a chapter at `time` (clamped to the timeline) and returns its id.
+    pub fn add_chapter(&mut self, time: Time, title: String) -> ChapterId {
+        let id = self.alloc_chapter_id();
+        let clamped = time.clamp(Time::ZERO, self.duration());
+        self.chapters.push(Chapter {
+            id,
+            time: clamped,
+            title,
+        });
+        self.sort_chapters();
+        id
+    }
+
+    pub fn rename_chapter(&mut self, id: ChapterId, title: String) -> bool {
+        let Some(ch) = self.chapters.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        if ch.title == title {
+            return false;
+        }
+        ch.title = title;
+        true
+    }
+
+    pub fn move_chapter(&mut self, id: ChapterId, time: Time) -> bool {
+        let clamped = time.clamp(Time::ZERO, self.duration());
+        let Some(ch) = self.chapters.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        if ch.time == clamped {
+            return false;
+        }
+        ch.time = clamped;
+        self.sort_chapters();
+        true
+    }
+
+    pub fn delete_chapter(&mut self, id: ChapterId) -> bool {
+        let before = self.chapters.len();
+        self.chapters.retain(|c| c.id != id);
+        self.chapters.len() != before
+    }
+
+    pub fn clear_chapters(&mut self) -> bool {
+        if self.chapters.is_empty() {
+            return false;
+        }
+        self.chapters.clear();
+        true
+    }
+
+    /// Generates chapters at the start of every video clip that does not
+    /// already have a chapter within 100 ms. Returns how many were added.
+    pub fn chapters_from_clips(&mut self) -> usize {
+        let Some(track) = self.video_track() else {
+            return 0;
+        };
+        let to_add: Vec<(Time, String)> = track
+            .clips
+            .iter()
+            .filter(|clip| {
+                !self
+                    .chapters
+                    .iter()
+                    .any(|ch| (ch.time.micros() - clip.timeline_start.micros()).abs() <= 100_000)
+            })
+            .map(|clip| {
+                let stem = std::path::Path::new(&clip.name)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| clip.name.clone());
+                (clip.timeline_start, stem)
+            })
+            .collect();
+        let added = to_add.len();
+        for (time, title) in to_add {
+            self.add_chapter(time, title);
+        }
+        added
+    }
+
+    fn sort_chapters(&mut self) {
+        self.chapters.sort_by_key(|c| (c.time, c.id));
     }
 
     pub fn set_playhead(&mut self, t: Time) {
@@ -249,6 +389,20 @@ impl Project {
     pub fn nudge_playhead(&mut self, delta: Time) {
         self.set_playhead(self.playhead.saturating_add(delta));
     }
+}
+
+/// Maps a timeline timestamp across collapsed gaps using `(old_start, old_end, new_start)` spans.
+fn remap_without_gaps(time: Time, spans: &[(Time, Time, Time)], packed_end: Time) -> Time {
+    for &(old_start, old_end, new_start) in spans {
+        if time < old_start {
+            // Fell inside a gap right before this clip: collapse to the seam.
+            return new_start;
+        }
+        if time < old_end {
+            return new_start.saturating_add(time.saturating_sub(old_start));
+        }
+    }
+    packed_end
 }
 
 #[cfg(test)]
@@ -435,5 +589,96 @@ mod tests {
             Time::from_secs(3.0)
         );
         assert!(project.clip(ClipId(9999)).is_none());
+    }
+
+    #[test]
+    fn chapters_crud_and_ordering() {
+        let mut project = project_with(&[10.0]);
+        let b = project.add_chapter(Time::from_secs(6.0), "Second".into());
+        let a = project.add_chapter(Time::from_secs(2.0), "First".into());
+        assert_eq!(project.chapters.len(), 2);
+        assert_eq!(project.chapters[0].id, a);
+        assert_eq!(project.chapters[1].id, b);
+
+        assert!(project.rename_chapter(a, "Opening".into()));
+        assert_eq!(project.chapter(a).unwrap().title, "Opening");
+
+        assert!(project.move_chapter(b, Time::from_secs(1.0)));
+        assert_eq!(project.chapters[0].id, b);
+        assert_eq!(project.chapters[0].time, Time::from_secs(1.0));
+
+        assert!(project.delete_chapter(a));
+        assert_eq!(project.chapters.len(), 1);
+        assert!(project.clear_chapters());
+        assert!(project.chapters.is_empty());
+    }
+
+    #[test]
+    fn without_gaps_remaps_chapters_across_collapsed_holes() {
+        let mut project = project_with(&[3.0, 4.0]);
+        let second = project.video_track().unwrap().clips[1].id;
+        // Move second clip to start at 7s (leaving a 4s gap [3, 7)).
+        project.move_clip(second, Time::from_secs(7.0)).unwrap();
+
+        project.add_chapter(Time::from_secs(1.0), "In first".into());
+        project.add_chapter(Time::from_secs(5.0), "In gap".into());
+        project.add_chapter(Time::from_secs(9.0), "In second".into());
+
+        let packed = project.without_gaps();
+        let times: Vec<(Time, &str)> = packed
+            .chapters
+            .iter()
+            .map(|c| (c.time, c.title.as_str()))
+            .collect();
+        assert_eq!(
+            times,
+            vec![
+                (Time::from_secs(1.0), "In first"),
+                (Time::from_secs(3.0), "In gap"),
+                (Time::from_secs(5.0), "In second"),
+            ]
+        );
+    }
+
+    #[test]
+    fn chapters_from_clips_creates_non_duplicate_markers() {
+        let mut project = project_with(&[3.0, 5.0]);
+        let added = project.chapters_from_clips();
+        assert_eq!(added, 2);
+        assert_eq!(project.chapters[0].time, Time::ZERO);
+        assert_eq!(project.chapters[0].title, "clip0");
+        assert_eq!(project.chapters[1].time, Time::from_secs(3.0));
+        assert_eq!(project.chapters[1].title, "clip1");
+        // Calling again does not duplicate existing markers.
+        assert_eq!(project.chapters_from_clips(), 0);
+    }
+
+    #[test]
+    fn add_source_imports_embedded_chapters_offset_to_clip_start() {
+        let mut project = project_with(&[4.0]);
+        let id = project.alloc_source_id();
+        let mut src = sample("part2.mp4", 6.0);
+        src.id = id;
+        let mut info = (*src.info).clone();
+        info.chapters = vec![
+            crate::media::SourceChapter {
+                start: Time::ZERO,
+                end: Time::from_secs(2.0),
+                title: "Part 2 Start".into(),
+            },
+            crate::media::SourceChapter {
+                start: Time::from_secs(2.5),
+                end: Time::from_secs(6.0),
+                title: "Part 2 Climax".into(),
+            },
+        ];
+        src.info = std::sync::Arc::new(info);
+        project.add_source(src);
+
+        assert_eq!(project.chapters.len(), 2);
+        assert_eq!(project.chapters[0].time, Time::from_secs(4.0));
+        assert_eq!(project.chapters[0].title, "Part 2 Start");
+        assert_eq!(project.chapters[1].time, Time::from_secs(6.5));
+        assert_eq!(project.chapters[1].title, "Part 2 Climax");
     }
 }

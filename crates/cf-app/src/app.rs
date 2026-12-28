@@ -7,8 +7,9 @@ use crate::export::{ExportEvent, ExportJob, ExportWorker, JobSource};
 use crate::import::{EngineInfo, ImportEvent, ImportWorker};
 use crate::preview::{PreviewRequest, PreviewWorker};
 use cf_core::media::export::{
-    analyze_smart_cut, check_compat, only_segments, plan_precise, timeline_pieces, CompatReport,
-    EncoderSpeed, ExportMode, ExportRange, PreciseSettings,
+    analyze_smart_cut, check_compat, only_segments, plan_precise, resolve_export_chapters,
+    timeline_pieces, CompatReport, EncoderSpeed, ExportChapter, ExportMode, ExportRange,
+    PreciseSettings,
 };
 use cf_core::media::preview::SeekMode;
 use cf_core::{CoreError, History, MergeOutcome, Preferences, ThemeMode, TrimEdge};
@@ -17,7 +18,7 @@ use cf_ui::dialogs::{about, settings};
 use cf_ui::fonts::FontSource;
 use cf_ui::i18n::{self, tr};
 use cf_ui::theme::{self, Metrics, Palette};
-use cf_ui::widgets::timeline::{DragEdge, DragState};
+use cf_ui::widgets::timeline::{ChapterDragState, DragEdge, DragState};
 use cf_ui::widgets::transport::EditAvailability;
 use cf_ui::widgets::{self, TransportAction};
 use eframe::CreationContext;
@@ -44,6 +45,9 @@ enum StatusMessage {
     ExportCancelled,
     Captured(String),
     CaptureFailed(String),
+    ChapterAdded(String),
+    ChaptersGenerated(usize),
+    ChaptersCopied(usize),
 }
 
 impl StatusMessage {
@@ -66,6 +70,13 @@ impl StatusMessage {
             Self::Captured(name) => format!("{}: {name}", tr("status.captured")),
             Self::CaptureFailed(detail) => {
                 format!("{}: {detail}", tr("status.capture_failed"))
+            }
+            Self::ChapterAdded(title) => format!("{}: {title}", tr("status.chapter_added")),
+            Self::ChaptersGenerated(count) => {
+                tr("status.chapters_generated").replace("{}", &count.to_string())
+            }
+            Self::ChaptersCopied(count) => {
+                tr("status.chapters_copied").replace("{}", &count.to_string())
             }
         }
     }
@@ -163,8 +174,17 @@ pub struct ClipForgeApp {
     drag: Option<cf_ui::widgets::timeline::DragState>,
     /// Project snapshot taken when the drag started, for a single undo step.
     drag_before: Option<cf_core::Project>,
+    /// In-flight chapter marker drag.
+    chapter_drag: Option<ChapterDragState>,
+    /// Project snapshot taken when a chapter drag started.
+    chapter_drag_before: Option<cf_core::Project>,
+    /// Active inline chapter title draft `(chapter_id, buffer)`.
+    chapter_edit: Option<(cf_core::ChapterId, String)>,
     /// True while the user is dragging the playhead on the ruler.
     scrubbing: bool,
+    /// True if playback was active when a ruler scrub started, so releasing
+    /// the pointer resumes playback from the new position.
+    resume_after_scrub: bool,
     /// Inline editor state for the transport bar's playhead timecode.
     timecode_edit: cf_ui::widgets::TimecodeEditState,
 
@@ -307,7 +327,11 @@ impl ClipForgeApp {
             history: History::default(),
             drag: None,
             drag_before: None,
+            chapter_drag: None,
+            chapter_drag_before: None,
+            chapter_edit: None,
             scrubbing: false,
+            resume_after_scrub: false,
             timecode_edit: Default::default(),
 
             audio,
@@ -996,9 +1020,67 @@ impl ClipForgeApp {
     }
 
     fn stop_playback(&mut self) {
+        self.resume_after_scrub = false;
+        self.scrubbing = false;
         if self.playing_preview {
             self.pause_transport();
             self.request_seek(false);
+        }
+    }
+
+    /// Moves the playhead to `target`, continuing playback if it was running
+    /// and the destination is before the end of the timeline.
+    fn seek_keeping_playback(&mut self, target: cf_core::Time, precise_if_paused: bool) {
+        let was_playing = self.playing_preview;
+        self.resume_after_scrub = false;
+        self.scrubbing = false;
+        self.timecode_edit.cancel();
+        self.project.set_playhead(target);
+        self.reset_audio();
+        self.follow_playhead = true;
+        if was_playing && self.project.playhead < self.duration() {
+            self.pause_transport();
+            self.start_playback();
+            if !self.playing_preview {
+                self.request_seek(precise_if_paused);
+            }
+        } else {
+            self.pause_transport();
+            self.request_seek(precise_if_paused);
+        }
+    }
+
+    fn handle_timeline_seek(&mut self, time: cf_core::Time, precise: bool) {
+        self.timecode_edit.cancel();
+        // A held pointer emits Seek every repaint, even at rest.
+        if self.scrubbing && !precise && time == self.project.playhead {
+            return;
+        }
+        if !precise {
+            if !self.scrubbing {
+                self.resume_after_scrub = self.playing_preview;
+            }
+            self.pause_transport();
+            self.project.set_playhead(time);
+            // Invalidate the queued audio: it belongs to the old spot.
+            self.reset_audio();
+            self.seek_frame(false, true);
+            self.scrubbing = true;
+        } else {
+            let resume = std::mem::take(&mut self.resume_after_scrub) || self.playing_preview;
+            self.scrubbing = false;
+            self.project.set_playhead(time);
+            self.reset_audio();
+            if resume && self.project.playhead < self.duration() {
+                self.pause_transport();
+                self.start_playback();
+                if !self.playing_preview {
+                    self.seek_frame(true, false);
+                }
+            } else {
+                self.pause_transport();
+                self.seek_frame(true, false);
+            }
         }
     }
 
@@ -1547,7 +1629,49 @@ impl ClipForgeApp {
         } else {
             None
         };
-        self.export_running = Some(ExportWorker::start(job, cover, ctx.clone()));
+        let chapters = self.resolved_export_chapters();
+        self.export_running = Some(ExportWorker::start(job, cover, chapters, ctx.clone()));
+    }
+
+    /// Resolves timeline chapters into the exported file's output timeline.
+    fn resolved_export_chapters(&self) -> Vec<ExportChapter> {
+        let project = self.export_project();
+        if project.chapters.is_empty() {
+            return Vec::new();
+        }
+        let Ok((range_start, range_end)) = self.export_range.resolve(&project) else {
+            return Vec::new();
+        };
+        match self.export_mode {
+            ExportMode::Precise => {
+                let Some(plan) = &self.export_precise_plan else {
+                    return Vec::new();
+                };
+                resolve_export_chapters(&project.chapters, range_start, range_end, plan.duration)
+            }
+            ExportMode::Lossless => {
+                let pieces = timeline_pieces(&project, range_start, range_end).unwrap_or_default();
+                let real = only_segments(&pieces);
+                if real.len() <= 1 {
+                    let Some(plan) = &self.export_plan else {
+                        return Vec::new();
+                    };
+                    let actual_start = range_start.saturating_add(plan.start_drift);
+                    let actual_end = actual_start.saturating_add(plan.real_duration);
+                    resolve_export_chapters(
+                        &project.chapters,
+                        actual_start,
+                        actual_end,
+                        plan.real_duration,
+                    )
+                } else {
+                    let total = real.iter().fold(cf_core::Time::ZERO, |acc, s| {
+                        acc.saturating_add(s.duration())
+                    });
+                    resolve_export_chapters(&project.chapters, range_start, range_end, total)
+                }
+            }
+        }
     }
 
     /// One entry per source the current export touches.
@@ -1674,10 +1798,14 @@ impl ClipForgeApp {
         } else {
             None
         };
+        let chapters_count = self.resolved_export_chapters().len();
+        let chapters_hint = (chapters_count > 0)
+            .then(|| tr("chapter.export_embed").replace("{}", &chapters_count.to_string()));
         let mut state = ExportDialogState {
             smart: &mut self.smart_enabled,
             smart_hint: &smart_hint,
             cover_hint: cover_hint.as_deref(),
+            chapters_hint: chapters_hint.as_deref(),
             cover_busy: self.cover_pending.is_some(),
             output_text: &mut self.export_output_text,
             remember_export_dir: self.prefs.remember_export_dir,
@@ -1750,8 +1878,8 @@ impl ClipForgeApp {
         let mut view = self.timeline_view;
         let width = (ui.available_width() - 24.0 - cf_ui::widgets::timeline_view::TRACK_HEAD_WIDTH)
             .max(1.0);
-        // Keep pointer-to-time mapping stable throughout a trim.
-        if self.drag.is_none() {
+        // Keep pointer-to-time mapping stable throughout a trim or chapter drag.
+        if self.drag.is_none() && self.chapter_drag.is_none() {
             view.layout(width, content_end, self.fit_timeline);
         }
 
@@ -1766,36 +1894,39 @@ impl ClipForgeApp {
         }
 
         self.timeline_view = view;
-        let input = TimelineInput {
-            cover: self.cover.as_ref().map(|(_, tex)| tex),
-            cover_busy: self.cover_pending.is_some(),
-            has_cover: self.cover.is_some()
-                || self.cover_pending.is_some()
-                || (!self.cover_removed
-                    && self
-                        .project
-                        .sources
-                        .iter()
-                        .any(|s| s.info.cover_index().is_some())),
-            view: &view,
-            project: &self.project,
-            playhead: self.project.playhead,
-            selected: self.selected_clip,
-            content_end,
-            preview_quality: self.prefs.preview_quality,
-            title: &tr("timeline.title"),
-            empty_hint: &tr("timeline.empty"),
-            drag: self.drag.as_ref(),
-            scrubbing: self.scrubbing,
-            edit: EditAvailability {
-                has_selection: self.selected_clip.is_some(),
-                can_undo: self.history.can_undo(),
-                can_redo: self.history.can_redo(),
-            },
-            icons: Some(&self.icons),
+        let (actions, drawn_width) = {
+            let mut input = TimelineInput {
+                cover: self.cover.as_ref().map(|(_, tex)| tex),
+                cover_busy: self.cover_pending.is_some(),
+                has_cover: self.cover.is_some()
+                    || self.cover_pending.is_some()
+                    || (!self.cover_removed
+                        && self
+                            .project
+                            .sources
+                            .iter()
+                            .any(|s| s.info.cover_index().is_some())),
+                view: &view,
+                project: &self.project,
+                playhead: self.project.playhead,
+                selected: self.selected_clip,
+                content_end,
+                preview_quality: self.prefs.preview_quality,
+                title: &tr("timeline.title"),
+                empty_hint: &tr("timeline.empty"),
+                drag: self.drag.as_ref(),
+                chapter_drag: self.chapter_drag.as_ref(),
+                chapter_edit: &mut self.chapter_edit,
+                scrubbing: self.scrubbing,
+                edit: EditAvailability {
+                    has_selection: self.selected_clip.is_some(),
+                    can_undo: self.history.can_undo(),
+                    can_redo: self.history.can_redo(),
+                },
+                icons: Some(&self.icons),
+            };
+            timeline(ui, &p, &mut input)
         };
-
-        let (actions, drawn_width) = timeline(ui, &p, &input);
 
         // Mirror the geometry the widget actually used so next frame's zoom
         // anchoring and scroll clamping agree with what was drawn.
@@ -1806,18 +1937,7 @@ impl ClipForgeApp {
         for action in actions {
             match action {
                 TimelineAction::Seek { time, precise } => {
-                    self.timecode_edit.cancel();
-                    // A held pointer emits Seek every repaint, even at rest.
-                    if self.scrubbing && !precise && time == self.project.playhead {
-                        continue;
-                    }
-                    self.pause_transport();
-                    self.project.set_playhead(time);
-                    // Invalidate the queued audio: it belongs to the old spot.
-                    self.reset_audio();
-                    self.seek_frame(precise, !precise);
-                    // `precise` marks the release, which ends the scrub.
-                    self.scrubbing = !precise;
+                    self.handle_timeline_seek(time, precise);
                 }
                 TimelineAction::Select(clip) => {
                     if self.selected_clip != clip {
@@ -1916,7 +2036,123 @@ impl ClipForgeApp {
                     }
                     self.drag = None;
                 }
+                TimelineAction::AddChapter => self.add_chapter_at(self.project.playhead),
+                TimelineAction::AddChapterAt(time) => self.add_chapter_at(time),
+                TimelineAction::JumpChapter(id) => self.jump_to_chapter(id),
+                TimelineAction::RenameChapter { id, title } => self.rename_chapter(id, title),
+                TimelineAction::DeleteChapter(id) => self.delete_chapter(id),
+                TimelineAction::ClearChapters => self.clear_chapters(),
+                TimelineAction::ChaptersFromClips => self.generate_chapters_from_clips(),
+                TimelineAction::CopyChaptersText => self.copy_chapters_text(ui.ctx()),
+                TimelineAction::ChapterDragStarted { id } => {
+                    if let Some(ch) = self.project.chapter(id) {
+                        self.chapter_drag_before = Some(self.project.clone());
+                        self.chapter_drag = Some(ChapterDragState {
+                            id,
+                            preview_at: ch.time,
+                            snap: None,
+                        });
+                    }
+                }
+                TimelineAction::ChapterDragMoved { at, snap } => {
+                    if let Some(drag) = &mut self.chapter_drag {
+                        drag.preview_at = at;
+                        drag.snap = snap.is_snapped().then_some(snap);
+                    }
+                }
+                TimelineAction::ChapterDragFinished => self.commit_chapter_drag(),
+                TimelineAction::ChapterDragCancelled => {
+                    if let Some(before) = self.chapter_drag_before.take() {
+                        self.project = before;
+                    }
+                    self.chapter_drag = None;
+                }
             }
+        }
+    }
+
+    fn add_chapter_at_playhead(&mut self) {
+        self.add_chapter_at(self.project.playhead);
+    }
+
+    fn add_chapter_at(&mut self, time: cf_core::Time) {
+        if self.project.sources.is_empty() {
+            return;
+        }
+        let before = self.project.clone();
+        let title = format!(
+            "{} {}",
+            tr("chapter.default_name"),
+            self.project.chapters.len() + 1
+        );
+        self.project.add_chapter(time, title.clone());
+        self.history
+            .push("edit.chapter_add", before, self.project.clone());
+        self.notify(StatusMessage::ChapterAdded(title));
+    }
+
+    fn jump_to_chapter(&mut self, id: cf_core::ChapterId) {
+        let Some(time) = self.project.chapter(id).map(|ch| ch.time) else {
+            return;
+        };
+        self.seek_keeping_playback(time, true);
+    }
+
+    fn rename_chapter(&mut self, id: cf_core::ChapterId, title: String) {
+        let before = self.project.clone();
+        if self.project.rename_chapter(id, title) {
+            self.history
+                .push("edit.chapter_rename", before, self.project.clone());
+        }
+    }
+
+    fn delete_chapter(&mut self, id: cf_core::ChapterId) {
+        let before = self.project.clone();
+        if self.project.delete_chapter(id) {
+            self.history
+                .push("edit.chapter_delete", before, self.project.clone());
+        }
+    }
+
+    fn clear_chapters(&mut self) {
+        let before = self.project.clone();
+        if self.project.clear_chapters() {
+            self.history
+                .push("edit.chapter_clear", before, self.project.clone());
+        }
+    }
+
+    fn generate_chapters_from_clips(&mut self) {
+        let before = self.project.clone();
+        let added = self.project.chapters_from_clips();
+        if added > 0 {
+            self.history
+                .push("edit.chapter_generate", before, self.project.clone());
+            self.notify(StatusMessage::ChaptersGenerated(added));
+        }
+    }
+
+    fn copy_chapters_text(&mut self, ctx: &Context) {
+        if self.project.chapters.is_empty() {
+            return;
+        }
+        let text = cf_core::format_chapters_text(&self.project.chapters);
+        ctx.copy_text(text);
+        self.notify(StatusMessage::ChaptersCopied(self.project.chapters.len()));
+    }
+
+    fn commit_chapter_drag(&mut self) {
+        let Some(drag) = self.chapter_drag.take() else {
+            return;
+        };
+        let Some(before) = self.chapter_drag_before.take() else {
+            return;
+        };
+        let mut after = before.clone();
+        if after.move_chapter(drag.id, drag.preview_at) {
+            self.project = after;
+            self.history
+                .push("edit.chapter_move", before, self.project.clone());
         }
     }
 
@@ -1947,6 +2183,9 @@ impl ClipForgeApp {
 
         match result {
             Ok(outcome) => {
+                if after == before {
+                    return;
+                }
                 let label = outcome.label();
                 self.project = after;
                 self.history.push(label, before, self.project.clone());
@@ -2074,6 +2313,7 @@ impl ClipForgeApp {
     /// Shared post-edit bookkeeping: clamp the playhead, refresh the frame,
     /// and recompute the export plan (the clip shape may have changed).
     fn after_edit(&mut self) {
+        self.chapter_edit = None;
         let duration = self.duration();
         let playhead = self.project.playhead;
         self.project.set_playhead(playhead.min(duration));
@@ -2086,7 +2326,11 @@ impl ClipForgeApp {
 
     /// Keyboard shortcuts. Ignored while a modal is open or a drag is running.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.settings_open || self.about_open || self.drag.is_some() {
+        if self.settings_open
+            || self.about_open
+            || self.drag.is_some()
+            || self.chapter_drag.is_some()
+        {
             return;
         }
         // Let text fields swallow keys first.
@@ -2103,8 +2347,8 @@ impl ClipForgeApp {
 
         // `consume_key` matches the exact modifier set, so Ctrl+Shift+Z cannot
         // be swallowed by the Ctrl+Z branch and vice versa.
-        let (space, split, delete, undo, redo, merge, arrow, jump_start, jump_end) =
-            ctx.input_mut(|i| {
+        let (space, split, delete, undo, redo, merge, chapter, arrow, jump_start, jump_end) = ctx
+            .input_mut(|i| {
                 let arrow = [Modifiers::SHIFT, Modifiers::NONE]
                     .into_iter()
                     .find_map(|mods| {
@@ -2121,6 +2365,7 @@ impl ClipForgeApp {
                     i.consume_key(Modifiers::COMMAND, Key::Z),
                     i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z),
                     i.consume_key(Modifiers::NONE, Key::M),
+                    !self.export_open && i.consume_key(Modifiers::NONE, Key::C),
                     arrow,
                     // Up/Down jump to the ends of the clip under the playhead,
                     // Home/End to the ends of the whole timeline.
@@ -2151,10 +2396,13 @@ impl ClipForgeApp {
         if merge {
             self.merge_selected();
         }
+        if chapter {
+            self.add_chapter_at_playhead();
+        }
 
         if let Some((key, shift)) = arrow {
-            self.stop_playback();
-            let delta = if shift == self.prefs.arrow_by_seconds {
+            let by_frame = shift == self.prefs.arrow_by_seconds;
+            let delta = if by_frame {
                 self.active_frame_rate().frame_duration()
             } else {
                 cf_core::Time::from_secs(if self.prefs.arrow_by_seconds {
@@ -2168,9 +2416,19 @@ impl ClipForgeApp {
             } else {
                 delta
             };
-            self.project.nudge_playhead(signed);
-            self.follow_playhead = true;
-            self.request_seek(true);
+            if by_frame {
+                self.stop_playback();
+                self.project.nudge_playhead(signed);
+                self.follow_playhead = true;
+                self.request_seek(true);
+            } else {
+                let target = self
+                    .project
+                    .playhead
+                    .saturating_add(signed)
+                    .clamp(cf_core::Time::ZERO, self.duration());
+                self.seek_keeping_playback(target, true);
+            }
         }
 
         if jump_start {
@@ -2294,11 +2552,7 @@ impl ClipForgeApp {
                 self.project.duration()
             });
 
-        self.stop_playback();
-        self.timecode_edit.cancel();
-        self.project.set_playhead(target);
-        self.reset_audio();
-        self.request_seek(true);
+        self.seek_keeping_playback(target, true);
     }
 
     fn media_sidebar(&mut self, ui: &mut Ui) {
@@ -2449,12 +2703,10 @@ impl ClipForgeApp {
             TransportAction::CoverFrame => self.cover_frame(),
             TransportAction::Capture => self.capture_frame(),
             TransportAction::Seek(target) => {
-                self.pause_transport();
-                self.project
-                    .set_playhead(target.clamp(cf_core::Time::ZERO, self.duration()));
-                self.reset_audio();
-                self.follow_playhead = true;
-                self.request_seek(true);
+                self.seek_keeping_playback(
+                    target.clamp(cf_core::Time::ZERO, self.duration()),
+                    true,
+                );
             }
         }
     }
@@ -2689,6 +2941,7 @@ impl ClipForgeApp {
     ) {
         for project in std::iter::once(&mut self.project)
             .chain(self.drag_before.iter_mut())
+            .chain(self.chapter_drag_before.iter_mut())
             .chain(self.history.snapshots_mut())
         {
             if let Some(source) = project
@@ -3347,6 +3600,86 @@ mod project_tests {
             press(&mut app, Key::ArrowRight, Modifiers::NONE),
             app.duration()
         );
+    }
+
+    #[test]
+    fn ruler_scrub_tracks_resume_intent_and_stop_clears_it() {
+        use cf_core::Time;
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        add_video(&mut app, "test.mp4");
+
+        // Starting a ruler scrub while playing remembers to resume on release.
+        app.playing_preview = true;
+        app.handle_timeline_seek(Time(1_000_000), false);
+        assert!(app.scrubbing);
+        assert!(app.resume_after_scrub);
+        assert!(!app.playing_preview);
+        assert_eq!(app.project.playhead, Time(1_000_000));
+
+        // Dragging further preserves resume intent.
+        app.handle_timeline_seek(Time(2_000_000), false);
+        assert!(app.resume_after_scrub);
+        assert_eq!(app.project.playhead, Time(2_000_000));
+
+        // Releasing consumes the resume flag and ends scrubbing.
+        app.handle_timeline_seek(Time(2_500_000), true);
+        assert!(!app.scrubbing);
+        assert!(!app.resume_after_scrub);
+        assert_eq!(app.project.playhead, Time(2_500_000));
+
+        // Explicit stop_playback clears any pending resume flag.
+        app.playing_preview = true;
+        app.handle_timeline_seek(Time(1_000_000), false);
+        assert!(app.resume_after_scrub);
+        app.stop_playback();
+        assert!(!app.scrubbing);
+        assert!(!app.resume_after_scrub);
+    }
+
+    #[test]
+    fn chapter_shortcut_edits_and_undo_redo_work() {
+        use cf_core::Time;
+        use egui::{Key, Modifiers};
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        add_video(&mut app, "test.mp4");
+        app.project.set_playhead(Time(1_500_000));
+
+        ctx.begin_pass(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        });
+        app.handle_shortcuts(&ctx);
+        ctx.end_pass().textures_delta.clear();
+
+        assert_eq!(app.project.chapters.len(), 1);
+        let id = app.project.chapters[0].id;
+        assert_eq!(app.project.chapters[0].time, Time(1_500_000));
+
+        app.rename_chapter(id, "Climax".into());
+        assert_eq!(app.project.chapter(id).unwrap().title, "Climax");
+
+        app.undo();
+        assert_ne!(app.project.chapter(id).unwrap().title, "Climax");
+
+        app.undo();
+        assert!(app.project.chapters.is_empty());
+
+        app.redo();
+        app.redo();
+        assert_eq!(app.project.chapter(id).unwrap().title, "Climax");
+
+        app.delete_chapter(id);
+        assert!(app.project.chapters.is_empty());
+        app.undo();
+        assert_eq!(app.project.chapters.len(), 1);
     }
 
     #[test]

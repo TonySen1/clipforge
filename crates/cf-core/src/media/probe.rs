@@ -20,8 +20,18 @@ pub struct MediaInfo {
     pub audio: Option<AudioStream>,
     /// Other streams we keep for display but do not edit (subtitles, data).
     pub extra_streams: Vec<ExtraStream>,
+    /// Chapters embedded in the source container, sorted by start time.
+    pub chapters: Vec<SourceChapter>,
     /// Container duration; the authoritative timeline length.
     pub duration: Time,
+}
+
+/// One chapter embedded in a source file's container metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceChapter {
+    pub start: Time,
+    pub end: Time,
+    pub title: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +126,7 @@ pub fn probe(install: &FfmpegInstall, path: &Path) -> Result<MediaInfo, CoreErro
             "json",
             "-show_format",
             "-show_streams",
+            "-show_chapters",
         ])
         .arg(path)
         .stdin(Stdio::null())
@@ -189,6 +200,30 @@ pub fn parse(path: &Path, json: &[u8]) -> Result<MediaInfo, CoreError> {
         })?;
 
     let format = raw.format.unwrap_or_default();
+    let mut chapters: Vec<SourceChapter> = raw
+        .chapters
+        .into_iter()
+        .filter_map(|ch| {
+            let start = ch.start_time.as_deref().and_then(Time::parse_secs)?;
+            if start < Time::ZERO {
+                return None;
+            }
+            let end = ch
+                .end_time
+                .as_deref()
+                .and_then(Time::parse_secs)
+                .unwrap_or(duration)
+                .max(start);
+            let title = ch
+                .tags
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("title"))
+                .map(|(_, v)| v.trim().to_owned())
+                .unwrap_or_default();
+            Some(SourceChapter { start, end, title })
+        })
+        .collect();
+    chapters.sort_by_key(|ch| ch.start);
 
     Ok(MediaInfo {
         path: path.to_path_buf(),
@@ -206,6 +241,7 @@ pub fn parse(path: &Path, json: &[u8]) -> Result<MediaInfo, CoreError> {
         video: parse_video(video),
         audio: audio.map(parse_audio),
         extra_streams,
+        chapters,
         duration,
     })
 }
@@ -273,6 +309,16 @@ struct RawProbe {
     #[serde(default)]
     streams: Vec<RawStream>,
     format: Option<RawFormat>,
+    #[serde(default)]
+    chapters: Vec<RawChapter>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawChapter {
+    start_time: Option<String>,
+    end_time: Option<String>,
+    #[serde(default)]
+    tags: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -522,5 +568,25 @@ mod tests {
     fn malformed_json_is_reported_as_bad_output() {
         let err = parse(Path::new("x.mp4"), b"{not json").unwrap_err();
         assert!(matches!(err, CoreError::FfmpegBadOutput { .. }));
+    }
+
+    #[test]
+    fn parses_embedded_chapters_sorted_by_start() {
+        let json = br#"{
+            "format": {"format_name": "mov,mp4", "duration": "120.0"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1280, "height": 720}
+            ],
+            "chapters": [
+                {"start_time": "45.5", "end_time": "120.0", "tags": {"TITLE": "Part Two"}},
+                {"start_time": "0.0", "end_time": "45.5", "tags": {"title": "  Intro  "}}
+            ]
+        }"#;
+        let info = parse(Path::new("chapters.mp4"), json).unwrap();
+        assert_eq!(info.chapters.len(), 2);
+        assert_eq!(info.chapters[0].start, Time::ZERO);
+        assert_eq!(info.chapters[0].title, "Intro");
+        assert_eq!(info.chapters[1].start, Time::from_secs(45.5));
+        assert_eq!(info.chapters[1].title, "Part Two");
     }
 }

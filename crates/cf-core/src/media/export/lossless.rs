@@ -152,6 +152,28 @@ pub fn build_lossless_command(
     has_audio: bool,
     output_for_container: &Path,
 ) -> Command {
+    build_lossless_command_with_chapters(
+        install,
+        source,
+        temp_output,
+        plan,
+        has_audio,
+        output_for_container,
+        None,
+    )
+}
+
+/// Builds the `ffmpeg` command line for a lossless single-clip export,
+/// optionally embedding chapters from an `ffmetadata` file.
+pub fn build_lossless_command_with_chapters(
+    install: &FfmpegInstall,
+    source: &Path,
+    temp_output: &Path,
+    plan: &LosslessPlan,
+    has_audio: bool,
+    output_for_container: &Path,
+    chapters_meta: Option<&Path>,
+) -> Command {
     let mut cmd = hidden_command(&install.ffmpeg);
 
     cmd.args(["-hide_banner", "-nostdin", "-y"])
@@ -160,14 +182,25 @@ pub fn build_lossless_command(
         .arg("-ss")
         .arg(format!("{:.6}", plan.real_start.as_secs_f64()))
         .arg("-i")
-        .arg(source)
-        .arg("-t")
+        .arg(source);
+
+    if let Some(meta) = chapters_meta {
+        cmd.args(["-f", "ffmetadata", "-i"]).arg(meta);
+    }
+
+    cmd.arg("-t")
         .arg(format!("{:.6}", plan.real_duration.as_secs_f64()))
         .args(["-map", "0:v:0"]);
 
     if has_audio {
         // `?` makes a missing audio track non-fatal.
         cmd.args(["-map", "0:a:0?"]);
+    }
+
+    if chapters_meta.is_some() {
+        cmd.args(["-map_chapters", "1"]);
+    } else {
+        cmd.args(["-map_chapters", "-1"]);
     }
 
     cmd.args([
