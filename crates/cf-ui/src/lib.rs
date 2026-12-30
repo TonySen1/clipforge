@@ -9,6 +9,7 @@ pub mod dialogs;
 pub mod fonts;
 pub mod i18n;
 pub mod icons;
+pub mod shortcuts;
 pub mod theme;
 pub mod widgets;
 

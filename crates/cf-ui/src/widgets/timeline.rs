@@ -9,8 +9,11 @@ use crate::theme::{Metrics, Palette};
 use crate::widgets::snap::{self, SnapKind, SnapResult};
 use crate::widgets::timeline_view::{format_tick, visible_ticks, TimelineView, TRACK_HEAD_WIDTH};
 use cf_core::domain::{format_chapter_timestamp, ChapterId, ClipRef, TrackKind};
+use cf_core::shortcuts::ShortcutAction;
 use cf_core::time::Time;
+use cf_core::ClipId;
 use egui::{pos2, vec2, Align2, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui};
+use std::collections::BTreeSet;
 
 const RULER_HEIGHT: f32 = 26.0;
 const TRACK_GAP: f32 = 6.0;
@@ -30,6 +33,15 @@ pub enum DragEdge {
 /// What the user did on the timeline this frame.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TimelineAction {
+    ToggleSnapping,
+    ToggleClip(ClipId),
+    SelectRange(ClipId),
+    MarqueeStarted(Marquee),
+    MarqueeSelection(BTreeSet<ClipId>, bool),
+    MarqueeCancelled,
+    CloseGap(Time),
+    CloseAllGaps,
+    Ungroup(cf_core::ClipId),
     CoverFrame,
     CoverFile,
     CoverRemove,
@@ -58,6 +70,7 @@ pub enum TimelineAction {
         clip: cf_core::ClipId,
         edge: DragEdge,
         grab_offset: Time,
+        press: egui::Pos2,
     },
     /// The pointer moved during a drag. `at` is where the clipboard goes:
     /// body drags report the clip's start, trims report the moving edge.
@@ -125,7 +138,9 @@ pub struct TimelineInput<'a> {
     pub project: &'a cf_core::Project,
     pub playhead: Time,
     pub can_paste: bool,
-    pub selected: Option<cf_core::ClipId>,
+    pub selected: &'a BTreeSet<ClipId>,
+    pub anchor: Option<ClipId>,
+    pub marquee: Option<&'a Marquee>,
     pub content_end: Time,
     pub preview_quality: cf_core::PreviewQuality,
     pub title: &'a str,
@@ -139,15 +154,36 @@ pub struct TimelineInput<'a> {
     /// True while a ruler scrub is in progress (owned by the app so it
     /// survives the pointer leaving the widget).
     pub scrubbing: bool,
+    pub snapping: bool,
+    pub shortcuts: &'a cf_core::shortcuts::ShortcutMap,
     /// Which edit buttons are enabled.
     pub edit: crate::widgets::transport::EditAvailability,
     pub icons: Option<&'a crate::icons::IconSet>,
 }
 
+impl TimelineInput<'_> {
+    fn hint(&self, label: String, action: cf_core::shortcuts::ShortcutAction) -> String {
+        format!("{label} ({})", self.shortcuts.binding(action))
+    }
+}
+
 /// A drag in progress. The app holds this between frames; nothing is written
 /// to the project until the pointer is released.
 #[derive(Clone, Debug, PartialEq)]
+pub struct Marquee {
+    pub start: egui::Pos2,
+    pub original: BTreeSet<ClipId>,
+    pub anchor: Option<ClipId>,
+    pub additive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct DragState {
+    pub press: egui::Pos2,
+    pub moved: bool,
+    pub moving: BTreeSet<ClipId>,
+    pub origin: Time,
+    pub span: Time,
     pub clip: cf_core::ClipId,
     pub edge: DragEdge,
     /// Distance from the grabbed point to the clip's edge, so the clip does not
@@ -191,7 +227,7 @@ pub fn timeline(
         pos2(avail.left() + 12.0, avail.top()),
         pos2(
             (avail.right() - 12.0).max(avail.left() + 13.0),
-            (avail.bottom() - 10.0).max(avail.top() + 40.0),
+            (avail.bottom() - 18.0).max(avail.top() + 40.0),
         ),
     );
     let response = ui.interact(
@@ -297,6 +333,95 @@ pub fn timeline(
             }
         });
     }
+    let busy = input.marquee.is_some()
+        || input.scrubbing
+        || input.drag.is_some()
+        || input.chapter_drag.is_some();
+    let blocked = popup_was_open || egui::Popup::is_any_open(ui.ctx());
+    let bar = Rect::from_min_size(pos2(body_left, rect.bottom() + 3.), vec2(body_width, 13.));
+    scrollbar(
+        ui,
+        p,
+        bar,
+        &view,
+        input.content_end,
+        !busy && !blocked && !ui.input(|i| i.pointer.middle_down()),
+        &mut actions,
+    );
+    if !busy && !blocked && response.dragged_by(egui::PointerButton::Middle) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        actions.push(TimelineAction::Scroll {
+            dx_pixels: -response.drag_delta().x,
+        });
+        return (actions, view.width);
+    }
+    if (input.scrubbing || input.drag.is_some_and(|d| d.moved))
+        && ui.input(|i| i.pointer.primary_down())
+    {
+        if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+            let dx =
+                edge_speed(pos.x - body_left, body_width) * ui.input(|i| i.stable_dt.min(0.05));
+            let can_scroll = if dx > 0. {
+                input.drag.is_some_and(|drag| drag.edge == DragEdge::Body)
+                    || view.scroll < view.max_scroll(input.content_end)
+            } else {
+                dx < 0. && view.scroll > Time::ZERO
+            };
+            if can_scroll {
+                actions.push(TimelineAction::Scroll { dx_pixels: dx });
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    if let Some(marquee) = input.marquee {
+        let (pos, released, escape) = ui.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                !i.pointer.primary_down(),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if escape || response.double_clicked() {
+            actions.push(TimelineAction::MarqueeCancelled);
+            if !escape {
+                actions.push(TimelineAction::Fit);
+            }
+        } else {
+            let pos = pos.unwrap_or(marquee.start);
+            let mut selected = BTreeSet::new();
+            if pos.distance(marquee.start) > 2. {
+                if marquee.additive {
+                    selected.clone_from(&marquee.original);
+                }
+                let area = Rect::from_two_pos(marquee.start, pos)
+                    .intersect(Rect::from_min_max(ruler.left_bottom(), rect.max));
+                painter.rect(
+                    area,
+                    2.,
+                    p.accent_soft,
+                    Stroke::new(1., p.accent),
+                    StrokeKind::Inside,
+                );
+                for (index, track) in input.project.tracks.iter().enumerate() {
+                    let (_, body) = track_row(rect, ruler, index, input.project.tracks.len());
+                    if !body.intersects(area) {
+                        continue;
+                    }
+                    let from = view.x_to_time(area.left() - body_left);
+                    let to = view.x_to_time(area.right() - body_left);
+                    selected.extend(
+                        track
+                            .clips
+                            .iter()
+                            .filter(|c| c.timeline_start < to && c.timeline_end() > from)
+                            .map(|c| c.id),
+                    );
+                }
+            }
+            actions.push(TimelineAction::MarqueeSelection(selected, released));
+        }
+        return (actions, view.width);
+    }
     handle_pointer(
         ui,
         &response,
@@ -308,10 +433,85 @@ pub fn timeline(
         popup_was_open,
         &mut actions,
     );
-    handle_timeline_context_menu(ui, &response, ruler, &view, input, &mut actions);
-    handle_wheel(ui, &response, &view, &mut actions);
+    if !busy && !ui.input(|i| i.pointer.middle_down()) {
+        handle_timeline_context_menu(ui, &response, ruler, &view, input, &mut actions);
+        handle_wheel(ui, &response, &view, &mut actions);
+    }
 
     (actions, view.width)
+}
+
+fn edge_speed(x: f32, width: f32) -> f32 {
+    let zone = 32_f32.min(width * 0.5);
+    let depth = (1. - x.min(width - x) / zone).clamp(0., 1.);
+    depth * depth * 900. * (x - width * 0.5).signum()
+}
+
+fn scrollbar(
+    ui: &mut Ui,
+    p: &Palette,
+    bar: Rect,
+    view: &TimelineView,
+    end: Time,
+    enabled: bool,
+    actions: &mut Vec<TimelineAction>,
+) {
+    let max = view.max_scroll(end).as_secs_f64() as f32;
+    let visible = view.visible_duration().as_secs_f64() as f32;
+    let width = (bar.width() * visible / (visible + max))
+        .max(24.)
+        .min(bar.width());
+    let travel = bar.width() - width;
+    let active = enabled && max > 0. && travel > 0.;
+    let left = bar.left()
+        + travel * (view.scroll.as_secs_f64() as f32 / max.max(f32::EPSILON)).clamp(0., 1.);
+    let thumb = Rect::from_min_size(pos2(left, bar.top()), vec2(width, bar.height()));
+    let id = ui.scope_id().with("timeline_scroll");
+    let response = ui.interact(
+        bar,
+        id,
+        if active {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hot = active && (response.hovered() || response.dragged());
+    ui.painter()
+        .rect_filled(bar.shrink2(vec2(0., 3.)), 4., p.bg_sunken);
+    ui.painter().rect_filled(
+        thumb.shrink2(vec2(0., 3.)),
+        4.,
+        if hot {
+            p.text_secondary
+        } else {
+            p.border_strong
+        },
+    );
+    if active && response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let offset = ui.data_mut(|d| {
+                if d.get_temp::<f32>(id).is_none() {
+                    d.insert_temp(
+                        id,
+                        if thumb.contains(pos) {
+                            pos.x - left
+                        } else {
+                            width * 0.5
+                        },
+                    );
+                }
+                d.get_temp::<f32>(id).unwrap_or_default()
+            });
+            let target = ((pos.x - bar.left() - offset) / travel).clamp(0., 1.) * max;
+            actions.push(TimelineAction::Scroll {
+                dx_pixels: (target - view.scroll.as_secs_f64() as f32) * view.px_per_sec,
+            });
+            ui.ctx().request_repaint();
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<f32>(id));
+    }
 }
 
 fn header(
@@ -320,6 +520,7 @@ fn header(
     input: &mut TimelineInput<'_>,
     actions: &mut Vec<TimelineAction>,
 ) {
+    let magnet_id = ui.scope_id().with("timeline_magnet");
     // Exact same height as the transport bar above it, with left and right
     // clusters both locked to `bar_rect.center().y` so every label and icon
     // shares one horizontal centerline.
@@ -353,7 +554,7 @@ fn header(
                 p,
                 input.icons,
                 crate::icons::Icon::Undo,
-                &crate::i18n::tr("toolbar.undo"),
+                &input.hint(tr("toolbar.undo"), ShortcutAction::Undo),
                 input.edit.can_undo,
                 false,
             )
@@ -366,7 +567,7 @@ fn header(
                 p,
                 input.icons,
                 crate::icons::Icon::Redo,
-                &crate::i18n::tr("toolbar.redo"),
+                &input.hint(tr("toolbar.redo"), ShortcutAction::Redo),
                 input.edit.can_redo,
                 false,
             )
@@ -383,7 +584,7 @@ fn header(
                 p,
                 input.icons,
                 crate::icons::Icon::Split,
-                &crate::i18n::tr("edit.split_hint"),
+                &input.hint(tr("edit.split_hint"), ShortcutAction::Split),
                 input.edit.has_selection,
                 false,
             )
@@ -396,7 +597,7 @@ fn header(
                 p,
                 input.icons,
                 crate::icons::Icon::Merge,
-                &crate::i18n::tr("edit.merge_hint"),
+                &input.hint(tr("edit.merge_hint"), ShortcutAction::Merge),
                 input.edit.has_selection,
                 false,
             )
@@ -409,7 +610,7 @@ fn header(
                 p,
                 input.icons,
                 crate::icons::Icon::Duplicate,
-                &crate::i18n::tr("edit.duplicate_hint"),
+                &input.hint(tr("edit.duplicate_hint"), ShortcutAction::DuplicateClip),
                 input.edit.has_selection,
                 false,
             )
@@ -422,13 +623,44 @@ fn header(
                 p,
                 input.icons,
                 crate::icons::Icon::Trash,
-                &crate::i18n::tr("toolbar.delete"),
+                &input.hint(tr("toolbar.delete"), ShortcutAction::Delete),
                 input.edit.has_selection,
                 true,
             )
             .clicked()
             {
                 actions.push(TimelineAction::Delete);
+            }
+            let (rect, toggle) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+            // Keep a stable lookup for the centered rect without a second click target.
+            ui.interact(rect, magnet_id, Sense::hover());
+            let toggle = toggle
+                .on_hover_text(if input.snapping {
+                    tr("edit.snap_on")
+                } else {
+                    tr("edit.snap_off")
+                })
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let hovered = toggle.hovered();
+            edit_button_background(ui, p, rect, hovered, toggle.is_pointer_button_down_on());
+            if let Some(icons) = input.icons {
+                let color = match (input.snapping, hovered) {
+                    (true, true) => p.accent_hover,
+                    (true, false) => p.accent,
+                    (false, true) => p.text_primary,
+                    (false, false) => p.text_secondary,
+                };
+                crate::icons::paint_centered(
+                    ui.painter(),
+                    icons,
+                    crate::icons::Icon::Magnet,
+                    rect,
+                    15.5,
+                    color,
+                );
+            }
+            if toggle.clicked() {
+                actions.push(TimelineAction::ToggleSnapping);
             }
         },
     );
@@ -446,7 +678,7 @@ fn header(
                         ui,
                         p,
                         &crate::i18n::tr("timeline.fit"),
-                        &crate::i18n::tr("timeline.fit_hint"),
+                        &input.hint(tr("timeline.fit_hint"), ShortcutAction::FitTimeline),
                         false,
                     )
                     .clicked()
@@ -505,7 +737,7 @@ fn header(
                             ui,
                             p,
                             "+",
-                            &tr("chapter.add_hint"),
+                            &input.hint(tr("chapter.add_hint"), ShortcutAction::AddChapter),
                             true,
                             has_media,
                         )
@@ -629,7 +861,7 @@ fn chapters_popover(
                 has_clips,
                 egui::Button::new(format!("+ {}", tr("chapter.add"))),
             )
-            .on_hover_text(tr("chapter.add_hint"))
+            .on_hover_text(input.hint(tr("chapter.add_hint"), ShortcutAction::AddChapter))
             .clicked()
         {
             actions.push(TimelineAction::AddChapter);
@@ -798,6 +1030,13 @@ fn chapters_popover(
     }
 }
 
+fn edit_button_background(ui: &Ui, p: &Palette, rect: Rect, hovered: bool, pressed: bool) {
+    if hovered || pressed {
+        let fill = if pressed { p.accent_soft } else { p.bg_hover };
+        ui.painter().rect_filled(rect, Metrics::RADIUS_SM_C, fill);
+    }
+}
+
 /// Toolbar-style icon button: icon when available, first label char otherwise.
 ///
 /// The tooltip always carries the full label so the control is never
@@ -827,10 +1066,7 @@ fn edit_button(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    if hovered || pressed {
-        let fill = if pressed { p.accent_soft } else { p.bg_hover };
-        ui.painter().rect_filled(rect, Metrics::RADIUS_SM_C, fill);
-    }
+    edit_button_background(ui, p, rect, hovered, pressed);
 
     let color = if !enabled {
         p.text_muted.gamma_multiply(0.6)
@@ -1015,14 +1251,24 @@ fn draw_tracks(
         let clipped = painter.with_clip_rect(body);
         draw_grid(&clipped, p, body, view);
 
-        for clip in &track.clips {
+        // Paint moving clips last so a rightward reorder stays visible.
+        let moving = |c: &&cf_core::Clip| input.drag.is_some_and(|d| d.moving.contains(&c.id));
+        let stationary = track.clips.iter().filter(|c| !moving(c));
+        let dragged = track.clips.iter().filter(moving);
+        for clip in stationary.chain(dragged) {
             // While dragging, draw the clip at its previewed position instead
             // of its committed one.
             let preview = input
                 .drag
-                .as_ref()
-                .filter(|drag| drag.clip == clip.id)
-                .map(|drag| drag.preview_at);
+                .filter(|d| d.moved && d.moving.contains(&clip.id))
+                .map(|d| {
+                    if d.edge == DragEdge::Body {
+                        d.preview_at
+                            .saturating_add(clip.timeline_start.saturating_sub(d.origin))
+                    } else {
+                        d.preview_at
+                    }
+                });
 
             draw_clip(
                 &clipped,
@@ -1030,7 +1276,7 @@ fn draw_tracks(
                 body,
                 view,
                 ClipRef { track, clip },
-                input.selected == Some(clip.id),
+                input.selected.contains(&clip.id),
                 track.kind,
                 preview,
                 input.drag.as_ref().map(|drag| drag.edge),
@@ -1116,6 +1362,11 @@ fn draw_clip(
     };
 
     painter.rect(clip_rect, CLIP_RADIUS, fill, stroke, StrokeKind::Inside);
+
+    if entry.clip.group.is_some() {
+        let y = clip_rect.bottom() - 4.;
+        painter.line_segment([pos2(left, y), pos2(right, y)], Stroke::new(3., p.cyan));
+    }
 
     // Refined top accent header bar (NLE clip signature).
     let header_bar = Rect::from_min_size(
@@ -1455,7 +1706,7 @@ fn handle_pointer(
         (
             i.pointer.primary_pressed(),
             i.pointer.press_origin(),
-            i.pointer.any_released(),
+            i.pointer.primary_released(),
             i.pointer.primary_down(),
             i.pointer.latest_pos(),
         )
@@ -1467,9 +1718,13 @@ fn handle_pointer(
             if let Some(pos) = live_pos {
                 let x = (pos.x - body_left).max(0.0);
                 let raw = view.x_to_time(x).clamp(Time::ZERO, input.content_end);
-                let candidates =
-                    snap::candidates_for_chapter(input.project, ch_drag.id, input.playhead);
-                let result = snap::snap(raw, &[raw], &candidates, view, snap::SNAP_PX);
+                let result = if input.snapping {
+                    let candidates =
+                        snap::candidates_for_chapter(input.project, ch_drag.id, input.playhead);
+                    snap::snap(raw, &[raw], &candidates, view, snap::SNAP_PX)
+                } else {
+                    SnapResult::unsnapped(raw)
+                };
                 actions.push(TimelineAction::ChapterDragMoved {
                     at: result.time.clamp(Time::ZERO, input.content_end),
                     snap: result,
@@ -1505,35 +1760,37 @@ fn handle_pointer(
     // underneath (which would otherwise commit an old snapshot on release).
     let popup_open = popup_was_open || egui::Popup::is_any_open(ui.ctx());
 
-    let started_in_ruler =
-        if other_widget_dragging || chapter_hit || (popup_open && !input.scrubbing) {
-            false
-        } else {
-            input.scrubbing
-                || (just_pressed
-                    && response.contains_pointer()
-                    && press_pos.is_some_and(|pos| ruler_rect.contains(pos)))
-        };
-
-    if started_in_ruler && pointer_down {
-        if let Some(pos) = live_pos {
-            // Clamp vertically away: only x matters while scrubbing.
-            let x = (pos.x - body_left).max(0.0);
-            let time = scrub_time(view, input, x);
-            actions.push(TimelineAction::Seek {
-                time,
-                precise: false,
-            });
+    if !input.scrubbing && input.drag.is_none() && ui.input(|i| i.pointer.middle_down()) {
+        return;
+    }
+    let playhead_x = body_left + view.time_to_x(input.playhead);
+    let on_line = |pos: egui::Pos2| {
+        rect.contains(pos)
+            && pos.y > ruler.bottom()
+            && (body_left..=rect.right()).contains(&playhead_x)
+            && (pos.x - playhead_x).abs() <= 3.
+    };
+    if response.hover_pos().is_some_and(on_line) && input.drag.is_none() && !popup_open {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let start_scrub = just_pressed
+        && !other_widget_dragging
+        && !chapter_hit
+        && !popup_open
+        && input.drag.is_none()
+        && response.contains_pointer()
+        && press_pos.is_some_and(|pos| ruler_rect.contains(pos) || on_line(pos));
+    if input.scrubbing || start_scrub {
+        if pointer_down || released {
+            if let Some(pos) = live_pos.or(press_pos) {
+                let x = (pos.x - body_left).max(0.0);
+                actions.push(TimelineAction::Seek {
+                    time: scrub_time(view, input, x),
+                    precise: released,
+                });
+            }
         }
-    } else if (input.scrubbing || started_in_ruler) && released {
-        if let Some(pos) = live_pos {
-            let x = (pos.x - body_left).max(0.0);
-            let time = scrub_time(view, input, x);
-            actions.push(TimelineAction::Seek {
-                time,
-                precise: true,
-            });
-        }
+        return;
     }
 
     let pointer = live_pos;
@@ -1541,6 +1798,9 @@ fn handle_pointer(
 
     // Double-click in the track area fits the project.
     if response.double_clicked() && !in_ruler && !popup_open {
+        if input.drag.is_some() {
+            actions.push(TimelineAction::DragCancelled);
+        }
         actions.push(TimelineAction::Fit);
         return;
     }
@@ -1549,7 +1809,6 @@ fn handle_pointer(
     // Start a drag on the clip under the initial press point.
     let press_in_tracks = !other_widget_dragging
         && !popup_open
-        && !input.scrubbing
         && input.drag.is_none()
         && just_pressed
         && response.contains_pointer()
@@ -1560,19 +1819,58 @@ fn handle_pointer(
         if let Some(pos) = press_pos {
             let x = pos.x - body_left;
             let time = view.x_to_time(x.max(0.0));
-            if let Some(hit) = hit_test(input, pos, time, body_left) {
-                actions.push(TimelineAction::Select(Some(hit.clip)));
-                actions.push(TimelineAction::DragStarted {
-                    clip: hit.clip,
-                    edge: hit.edge,
-                    grab_offset: hit.grab_offset,
-                });
+            let mods = ui.input(|i| {
+                i.events
+                    .iter()
+                    .find_map(|event| match event {
+                        egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } => Some(*modifiers),
+                        _ => None,
+                    })
+                    .unwrap_or(i.modifiers)
+            });
+            let toggle = mods.ctrl || mods.command;
+            if let Some(hit) = hit_test(input, pos, time, rect, ruler) {
+                if mods.shift {
+                    actions.push(TimelineAction::SelectRange(hit.clip));
+                } else if toggle {
+                    actions.push(TimelineAction::ToggleClip(hit.clip));
+                } else if released {
+                    actions.push(TimelineAction::Select(Some(hit.clip)));
+                } else {
+                    actions.push(TimelineAction::DragStarted {
+                        clip: hit.clip,
+                        edge: hit.edge,
+                        grab_offset: hit.grab_offset,
+                        press: pos,
+                    });
+                }
+            } else if released {
+                actions.push(TimelineAction::Select(None));
+            } else {
+                actions.push(TimelineAction::MarqueeStarted(Marquee {
+                    start: pos,
+                    original: input.selected.clone(),
+                    anchor: input.anchor,
+                    additive: toggle || mods.shift,
+                }));
             }
         }
     }
 
     // Report movement while a drag is active.
     if let Some(drag) = input.drag {
+        if !drag.moved && pointer.is_some_and(|p| p.distance(drag.press) < 2.) {
+            if released {
+                actions.push(TimelineAction::DragCancelled);
+                actions.push(TimelineAction::Select(Some(drag.clip)));
+            }
+            return;
+        }
         if pointer_down || released {
             if let Some(pos) = pointer {
                 let x = (pos.x - body_left).max(0.0);
@@ -1588,19 +1886,29 @@ fn handle_pointer(
                 }
                 .max(Time::ZERO);
 
-                let edges = edges_for(input.project, drag, raw);
-                let candidates = snap::candidates(input.project, Some(drag.clip), input.playhead);
-                let mut result = snap::snap(raw, &edges, &candidates, view, snap::SNAP_PX);
+                let result = if input.snapping {
+                    let edges = edges_for(drag, raw);
+                    let candidates = snap::candidates_with_exclusions(
+                        input.project,
+                        |id| drag.moving.contains(&id),
+                        None,
+                        input.playhead,
+                    );
+                    let mut result = snap::snap(raw, &edges, &candidates, view, snap::SNAP_PX);
 
-                if !result.is_snapped() {
-                    if let Some(rate) = clip_frame_rate(input.project, drag.clip) {
-                        let frame = snap::snap_to_frame(result.time, rate, view, snap::SNAP_PX);
-                        if frame.is_snapped() {
-                            result = frame;
+                    if !result.is_snapped() {
+                        if let Some(rate) = clip_frame_rate(input.project, drag.clip) {
+                            let frame = snap::snap_to_frame(result.time, rate, view, snap::SNAP_PX);
+                            if frame.is_snapped() {
+                                result = frame;
+                            }
                         }
                     }
-                }
 
+                    result
+                } else {
+                    SnapResult::unsnapped(raw)
+                };
                 actions.push(TimelineAction::DragMoved {
                     at: result.time.max(Time::ZERO),
                     snap: result,
@@ -1614,19 +1922,6 @@ fn handle_pointer(
             actions.push(TimelineAction::DragFinished);
         }
     }
-
-    // A plain click (no drag) selects, or clears the selection.
-    if response.clicked() && !in_ruler && input.drag.is_none() && !popup_open {
-        if let Some(pos) = pointer {
-            let x = pos.x - body_left;
-            let time = view.x_to_time(x.max(0.0));
-            actions.push(TimelineAction::Select(
-                hit_test(input, pos, time, body_left).map(|hit| hit.clip),
-            ));
-        }
-    }
-
-    let _ = ui;
 }
 
 /// Result of hit testing a pointer against the clips.
@@ -1649,11 +1944,19 @@ fn hit_test(
     input: &TimelineInput<'_>,
     pos: egui::Pos2,
     time: Time,
-    body_left: f32,
+    rect: Rect,
+    ruler: Rect,
 ) -> Option<ClipHit> {
+    let body_left = ruler.left();
     let view = input.view;
 
-    for track in &input.project.tracks {
+    for (index, track) in input.project.tracks.iter().enumerate() {
+        if !track_row(rect, ruler, index, input.project.tracks.len())
+            .1
+            .contains(pos)
+        {
+            continue;
+        }
         let Some(clip) = track.clip_at(time) else {
             continue;
         };
@@ -1704,6 +2007,9 @@ fn hit_test(
 /// by mouse alone.
 fn scrub_time(view: &TimelineView, input: &TimelineInput<'_>, x: f32) -> Time {
     let raw = view.x_to_time(x).min(input.content_end);
+    if !input.snapping {
+        return raw;
+    }
     // Exclude the playhead itself: it is the thing being dragged, so snapping
     // to its own position would pin the scrub in place.
     let candidates: Vec<_> = snap::candidates(input.project, None, input.playhead)
@@ -1714,16 +2020,10 @@ fn scrub_time(view: &TimelineView, input: &TimelineInput<'_>, x: f32) -> Time {
     snapped.time.min(input.content_end).max(Time::ZERO)
 }
 
-fn edges_for(project: &cf_core::Project, drag: &DragState, at: Time) -> Vec<Time> {
-    let Some(entry) = project.clip(drag.clip) else {
-        return vec![at];
-    };
+fn edges_for(drag: &DragState, at: Time) -> Vec<Time> {
     match drag.edge {
-        DragEdge::Body => {
-            let end = at.saturating_add(entry.clip.duration());
-            vec![at, end]
-        }
-        DragEdge::Start | DragEdge::End => vec![at],
+        DragEdge::Body => vec![at, at.saturating_add(drag.span)],
+        _ => vec![at],
     }
 }
 
@@ -1836,7 +2136,9 @@ fn handle_timeline_context_menu(
                         track.clip_at(at).map(|clip| clip.id)
                     });
                 if let Some(id) = clip {
-                    actions.push(TimelineAction::Select(Some(id)));
+                    if !input.selected.contains(&id) {
+                        actions.push(TimelineAction::Select(Some(id)));
+                    }
                 }
                 (at, near_playhead, clip)
             });
@@ -1860,7 +2162,26 @@ fn handle_timeline_context_menu(
         let clicked =
             ui.data(|d| d.get_temp::<(Time, bool, Option<cf_core::ClipId>)>(click_time_id));
         let target = clicked.and_then(|(at, _, clip)| clip.map(|id| (id, at)));
+        if let Some((at, _, None)) = clicked {
+            if input.project.gap_at(at).is_some() && ui.button(tr("edit.close_gap")).clicked() {
+                actions.push(TimelineAction::CloseGap(at));
+                ui.close();
+            }
+        }
+        if input.project.gaps().next().is_some() && ui.button(tr("edit.close_all")).clicked() {
+            actions.push(TimelineAction::CloseAllGaps);
+            ui.close();
+        }
         if let Some((id, at)) = target {
+            if input
+                .project
+                .clip(id)
+                .is_some_and(|entry| entry.clip.group.is_some())
+                && ui.button(tr("edit.ungroup")).clicked()
+            {
+                actions.push(TimelineAction::Ungroup(id));
+                ui.close();
+            }
             for (key, action, enabled) in [
                 ("edit.copy", TimelineAction::CopyClip, true),
                 ("edit.paste", TimelineAction::PasteClip, input.can_paste),
@@ -1873,7 +2194,9 @@ fn handle_timeline_context_menu(
                     .clicked()
                 {
                     // Playback may have moved the selection while the menu was open.
-                    actions.push(TimelineAction::Select(Some(id)));
+                    if !input.selected.contains(&id) {
+                        actions.push(TimelineAction::Select(Some(id)));
+                    }
                     actions.push(action);
                     ui.close();
                 }
@@ -1894,7 +2217,10 @@ fn handle_timeline_context_menu(
                 ui.close();
             }
         }
-        if ui.button(tr("chapter.add_hint")).clicked() {
+        if ui
+            .button(input.hint(tr("chapter.add_hint"), ShortcutAction::AddChapter))
+            .clicked()
+        {
             actions.push(TimelineAction::AddChapter);
             ui.close();
         }
@@ -1972,6 +2298,14 @@ fn ellipsize(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_scroll_accelerates_and_caps_outside() {
+        assert_eq!(super::edge_speed(32., 800.), 0.);
+        assert!(super::edge_speed(780., 800.) > 0.);
+        assert!(super::edge_speed(1., 800.) < super::edge_speed(20., 800.));
+        assert_eq!(super::edge_speed(850., 800.), 900.);
+    }
 
     #[test]
     fn ellipsize_respects_the_budget() {

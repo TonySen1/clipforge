@@ -126,6 +126,10 @@ impl Locale {
     }
 }
 
+const fn snapping_default() -> bool {
+    true
+}
+
 /// Application-level preferences, persisted outside the project/undo stack.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -142,6 +146,10 @@ pub struct Preferences {
     pub preview_muted: bool,
     /// Gain in thousandths, matching the preview audio engine.
     pub preview_volume_milli: u16,
+    #[serde(default = "snapping_default")]
+    pub snapping: bool,
+    #[serde(default)]
+    pub shortcuts: crate::shortcuts::ShortcutMap,
     pub arrow_by_seconds: bool,
     /// Remember the last interval even while stepping by frame.
     pub arrow_seconds: u32,
@@ -199,6 +207,8 @@ impl Default for Preferences {
             preview_muted: true,
             preview_volume_milli: 800,
             arrow_by_seconds: false,
+            snapping: snapping_default(),
+            shortcuts: Default::default(),
             arrow_seconds: 1,
             selection_follows_playhead: true,
             preview_quality: PreviewQuality::default(),
@@ -309,6 +319,7 @@ mod tests {
             std::fs::write(&path, data).unwrap();
             let prefs = Preferences::load_from(&path).unwrap();
             assert!(!prefs.arrow_by_seconds);
+            assert!(prefs.snapping);
             assert_eq!(prefs.arrow_seconds, 1);
         }
         std::fs::write(&path, r#"{"arrow_seconds":12}"#).unwrap();
@@ -338,6 +349,8 @@ mod tests {
             preview_muted: false,
             preview_volume_milli: 375,
             arrow_by_seconds: true,
+            snapping: false,
+            shortcuts: Default::default(),
             arrow_seconds: 5,
             selection_follows_playhead: false,
             remove_gaps_on_export: true,

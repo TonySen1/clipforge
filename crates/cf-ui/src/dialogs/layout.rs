@@ -62,10 +62,14 @@ pub(super) fn simple_row(ui: &mut Ui, p: &Palette, title: &str, control: impl Fn
 }
 
 pub(super) fn row_divider(ui: &mut Ui, p: &Palette) {
-    ui.add_space(11.0);
+    divider_with_spacing(ui, p, 11.);
+}
+
+pub(super) fn divider_with_spacing(ui: &mut Ui, p: &Palette, spacing: f32) {
+    ui.add_space(spacing);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 0.0, p.divider);
-    ui.add_space(11.0);
+    ui.add_space(spacing);
 }
 
 /// Shared look for the editable fields so they match the segmented track.

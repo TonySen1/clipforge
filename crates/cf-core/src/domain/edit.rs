@@ -16,6 +16,7 @@
 use crate::domain::clip::{Clip, ClipId};
 use crate::domain::project::Project;
 use crate::time::{FrameRate, Time};
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// Why an edit was refused. The UI turns these into localized messages.
@@ -128,8 +129,19 @@ impl Project {
         template: &Clip,
         after: Option<ClipId>,
     ) -> Result<ClipId, EditError> {
-        if self.source(template.source_id).is_none() {
-            return Err(EditError::MissingSource(template.source_id));
+        Ok(self.insert_clip_copies(std::slice::from_ref(template), after)?[0])
+    }
+
+    /// Validate before allocating IDs, then shift the tail and chapters once.
+    pub fn insert_clip_copies(
+        &mut self,
+        templates: &[Clip],
+        after: Option<ClipId>,
+    ) -> Result<Vec<ClipId>, EditError> {
+        for clip in templates {
+            if self.source(clip.source_id).is_none() {
+                return Err(EditError::MissingSource(clip.source_id));
+            }
         }
         let track = self.video_track().ok_or(EditError::MissingVideoTrack)?;
         let at = match after {
@@ -139,8 +151,19 @@ impl Project {
                 .timeline_end(),
             None => track.end(),
         };
-        let duration = template.duration();
-        let id = self.alloc_clip_id();
+        let mut cursor = at;
+        let mut copies = Vec::with_capacity(templates.len());
+        for template in templates {
+            let copy = Clip {
+                id: self.alloc_clip_id(),
+                timeline_start: cursor,
+                group: None,
+                ..template.clone()
+            };
+            cursor = copy.timeline_end();
+            copies.push(copy);
+        }
+        let duration = cursor.saturating_sub(at);
         for clip in self.tracks.iter_mut().flat_map(|track| &mut track.clips) {
             if clip.timeline_start >= at {
                 clip.timeline_start = clip.timeline_start.saturating_add(duration);
@@ -153,16 +176,110 @@ impl Project {
         }
         let track = self.video_track_mut().expect("video track checked above");
         let index = track.clips.partition_point(|clip| clip.timeline_start < at);
-        track.clips.insert(
-            index,
-            Clip {
-                id,
-                timeline_start: at,
-                group: None,
-                ..template.clone()
-            },
+        let ids = copies.iter().map(|c| c.id).collect();
+        track.clips.splice(index..index, copies);
+        Ok(ids)
+    }
+
+    pub fn delete_clips(&mut self, ids: &BTreeSet<ClipId>) -> Result<(), EditError> {
+        for &id in ids {
+            self.clip(id).ok_or(EditError::NotFound(id))?;
+        }
+        for &id in ids {
+            self.delete_clip(id)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve group membership once when grabbing a selection.
+    pub fn moving_clips(&self, ids: &BTreeSet<ClipId>) -> BTreeSet<ClipId> {
+        let groups: BTreeSet<_> = self
+            .clips()
+            .filter(|e| ids.contains(&e.clip.id))
+            .filter_map(|e| e.clip.group)
+            .collect();
+        let mut moving = ids.clone();
+        moving.extend(
+            self.clips()
+                .filter(|e| e.clip.group.is_some_and(|g| groups.contains(&g)))
+                .map(|e| e.clip.id),
         );
-        Ok(id)
+        moving
+    }
+
+    /// Target is the new left edge of the whole block, not the grabbed clip.
+    pub fn move_clips_or_reorder(
+        &mut self,
+        ids: &BTreeSet<ClipId>,
+        target: Time,
+    ) -> Result<(), EditError> {
+        let moving = self.moving_clips(ids);
+        let track = self.video_track_mut().ok_or(EditError::MissingVideoTrack)?;
+        let existing: BTreeSet<_> = track.clips.iter().map(|c| c.id).collect();
+        if let Some(&missing) = moving.difference(&existing).next() {
+            return Err(EditError::NotFound(missing));
+        }
+        let mut block: Vec<_> = track
+            .clips
+            .iter()
+            .filter(|c| moving.contains(&c.id))
+            .cloned()
+            .collect();
+        let Some(first) = block.first() else {
+            return Ok(());
+        };
+        let origin = first.timeline_start;
+        let target = target.max(Time::ZERO);
+        let delta = target.saturating_sub(origin);
+        if delta == Time::ZERO {
+            return Ok(());
+        }
+        let span = block.last().unwrap().timeline_end().saturating_sub(origin);
+        track.clips.retain(|c| !moving.contains(&c.id));
+        let rest = &mut track.clips;
+        let overlaps = block.iter().any(|c| {
+            let start = c.timeline_start.saturating_add(delta);
+            let i = rest.partition_point(|other| other.timeline_end() <= start);
+            rest.get(i)
+                .is_some_and(|other| other.timeline_start < c.timeline_end().saturating_add(delta))
+        });
+        let mut destination = target;
+        if overlaps {
+            // Compare the leading edge against original midpoints before
+            // closing the vacated slots. Preserve unrelated gaps.
+            let edge = if delta.is_negative() {
+                target
+            } else {
+                target.saturating_add(span)
+            };
+            let index = rest.partition_point(|c| {
+                c.timeline_start
+                    .saturating_add(Time(c.duration().micros() / 2))
+                    <= edge
+            });
+            let mut removed = Time::ZERO;
+            let mut iter = block.iter().peekable();
+            for c in rest.iter_mut() {
+                while let Some(old) = iter.next_if(|old| old.timeline_start < c.timeline_start) {
+                    removed = removed.saturating_add(old.duration());
+                }
+                c.timeline_start = c.timeline_start.saturating_sub(removed);
+            }
+            destination = if index == 0 {
+                Time::ZERO
+            } else {
+                rest[index - 1].timeline_end()
+            };
+            for c in &mut rest[index..] {
+                c.timeline_start = c.timeline_start.saturating_add(span);
+            }
+        }
+        for c in &mut block {
+            c.timeline_start = destination.saturating_add(c.timeline_start.saturating_sub(origin));
+        }
+        rest.extend(block);
+        rest.sort_by_key(|c| c.timeline_start);
+        Ok(())
     }
 
     /// Splits a clip at a timeline position, producing two clips that together
@@ -197,6 +314,12 @@ impl Project {
         let right_id = self.alloc_clip_id();
         let mut left = original.clone();
         left.source_out = source_cut;
+        left.group = None;
+        if let Some(group) = original.group {
+            if self.group_members(group).len() == 2 {
+                self.ungroup_clip(clip_id)?;
+            }
+        }
 
         let right = Clip {
             id: right_id,
@@ -204,7 +327,7 @@ impl Project {
             source_in: source_cut,
             source_out: original.source_out,
             timeline_start: at,
-            group: original.group,
+            group: None,
             name: original.name.clone(),
         };
 
@@ -487,6 +610,20 @@ impl Project {
         self.set_group(right.id, group);
 
         Ok(MergeOutcome::Grouped { group })
+    }
+
+    pub fn ungroup_clip(&mut self, clip_id: ClipId) -> Result<(), EditError> {
+        let entry = self.clip(clip_id).ok_or(EditError::NotFound(clip_id))?;
+        if let Some(group) = entry.clip.group {
+            for track in &mut self.tracks {
+                for clip in &mut track.clips {
+                    if clip.group == Some(group) {
+                        clip.group = None;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Clips whose group matches, in timeline order.
@@ -976,6 +1113,16 @@ mod tests {
     }
 
     #[test]
+    fn split_releases_both_halves_and_orphan() {
+        let mut p = project_with(&[4., 4.]);
+        let clips = &p.video_track().unwrap().clips;
+        let (a, b) = (clips[0].id, clips[1].id);
+        p.merge_clips(a, b).unwrap();
+        p.split_clip(b, Time::from_secs(6.), FPS30).unwrap();
+        assert!(p.clips().all(|entry| entry.clip.group.is_none()));
+    }
+
+    #[test]
     fn merge_different_sources_groups_instead() {
         let mut project = project_with(&[4.0, 4.0]);
         let first = project.video_track().unwrap().clips[0].id;
@@ -1014,6 +1161,86 @@ mod tests {
         // Pass them reversed.
         let outcome = project.merge_clips(right, id).unwrap();
         assert!(matches!(outcome, MergeOutcome::Merged { .. }));
+    }
+
+    #[test]
+    fn disjoint_selection_retains_spacing_and_expands_groups() {
+        let mut p = project_with(&[4., 4., 4., 4.]);
+        let ids: Vec<_> = p
+            .video_track()
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        p.merge_clips(ids[0], ids[1]).unwrap();
+        let selected = BTreeSet::from([ids[1], ids[3]]);
+        p.move_clips_or_reorder(&selected, Time::from_secs(20.))
+            .unwrap();
+        for (i, t) in [20., 24., 8., 32.].into_iter().enumerate() {
+            assert_eq!(
+                p.clip(ids[i]).unwrap().clip.timeline_start,
+                Time::from_secs(t)
+            );
+        }
+        p.move_clips_or_reorder(&selected, Time::from_secs(8.))
+            .unwrap();
+        let clips = &p.video_track().unwrap().clips;
+        assert_eq!(
+            clips[2]
+                .timeline_start
+                .saturating_sub(clips[0].timeline_start),
+            Time::from_secs(12.)
+        );
+        assert!(clips
+            .windows(2)
+            .all(|w| w[0].timeline_end() <= w[1].timeline_start));
+    }
+
+    #[test]
+    fn batch_edits_are_atomic_and_ordered() {
+        use crate::History;
+        for case in 0..5 {
+            let mut p = project_with(&[4., 4., 4.]);
+            let before = p.clone();
+            let mut history = History::default();
+            let clips = p.video_track().unwrap().clips.clone();
+            let (a, b, c) = (clips[0].id, clips[1].id, clips[2].id);
+            let pair = BTreeSet::from([b, c]);
+            history
+                .commit(&mut p, "batch", |p| match case {
+                    0 => p.move_clips_or_reorder(&pair, Time::from_secs(10.)),
+                    1 => p.move_clips_or_reorder(&pair, Time::ZERO),
+                    2 => p.move_clips_or_reorder(&BTreeSet::from([a]), Time::from_secs(7.)),
+                    3 => p.delete_clips(&pair),
+                    _ => p.insert_clip_copies(&clips[1..], Some(a)).map(|_| ()),
+                })
+                .unwrap();
+            let result = &p.video_track().unwrap().clips;
+            assert!(result[0].timeline_start >= Time::ZERO);
+            assert!(result
+                .windows(2)
+                .all(|w| w[0].timeline_end() <= w[1].timeline_start));
+            let ids: Vec<_> = result.iter().map(|c| c.id).collect();
+            match case {
+                0 => {
+                    assert_eq!(result[1].timeline_start, Time::from_secs(10.));
+                    assert_eq!(result[2].timeline_start, Time::from_secs(14.));
+                }
+                1 | 2 => assert_eq!(ids, [b, c, a]),
+                3 => assert_eq!(ids, [a]),
+                _ => {
+                    assert_eq!(ids.len(), 5);
+                    assert_eq!(ids[3..], [b, c]);
+                    assert_eq!(result[1].source_id, clips[1].source_id);
+                }
+            }
+            let after = p.clone();
+            assert!(history.undo(&mut p).is_some());
+            assert_eq!(p, before);
+            assert!(history.redo(&mut p).is_some());
+            assert_eq!(p, after);
+        }
     }
 
     #[test]

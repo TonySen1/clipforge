@@ -11,6 +11,7 @@ toolbar:
   export: 导出
   undo: 撤销
   redo: 重做
+  shortcuts: 快捷键
   settings: 设置
   about: 关于
   split: 分割
@@ -53,6 +54,28 @@ update:
   verify_failed: "安装包校验失败"
   storage_failed: "无法创建临时目录"
   launch_failed: "无法启动安装向导"
+
+shortcuts:
+  close: 关闭
+  done: 完成
+  title: "快捷键"
+  reset: "恢复默认"
+  record: "请按键…（Esc 取消）"
+  conflict: "该快捷键已分配给「{}」"
+  play_pause: "播放 / 暂停"
+  split: "分割片段"
+  merge: "合并片段"
+  delete: "删除片段"
+  prev_cut: "上一个切点"
+  next_cut: "下一个切点"
+  add_chapter: "添加章节"
+  fit_timeline: "适应时间轴"
+  copy_clip: "复制片段"
+  paste_clip: "粘贴片段"
+  duplicate_clip: "创建副本"
+  undo: "撤销"
+  redo: "重做"
+  export: "导出"
 
 settings:
   arrows: "方向键步进"
@@ -126,6 +149,8 @@ status:
   chapters_copied: "已复制 {} 条章节时间轴"
 
 media:
+  selected_count: "已选 {} 个片段"
+  selected_duration: "选中总时长 {}"
   sources: 媒体
   remove: 从项目中移除
   removed: 已移除
@@ -158,10 +183,18 @@ media:
   audio_unavailable: 音频不可用
 
 edit:
+  ungroup: "取消分组"
+  close_gap: "闭合此处空隙"
+  close_all: "清除全部空隙"
+  grouped: "已将相邻片段编组（可右键取消分组）"
+  merged: "已合并为单个片段"
+  snap_on: "磁吸已开启，点击关闭"
+  snap_off: "磁吸已关闭，点击开启"
   copy: 复制片段
   paste: 粘贴片段
   duplicate: 创建副本
-  duplicate_hint: 创建副本（Ctrl+D）
+  duplicate_hint: 创建副本
+  copied_many: 已复制所选片段
   copied: 已复制片段
   source_removed: 源素材已移除，已清空片段剪贴板。
   split: 分割片段
@@ -179,8 +212,8 @@ edit:
   no_neighbour: 没有可合并的相邻片段
   nothing_to_undo: 没有可撤销的操作
   nothing_to_redo: 没有可重做的操作
-  split_hint: 在播放头处分割所选片段（S）
-  merge_hint: 与相邻片段合并（M）
+  split_hint: 在播放头处分割所选片段
+  merge_hint: 与相邻片段合并
 
 export:
   title: 导出
@@ -306,7 +339,7 @@ cover:
 chapter:
   title: 章节
   add: 添加章节
-  add_hint: 在播放头处添加章节（C）
+  add_hint: 在播放头处添加章节
   add_here: "在此处添加章节（{}）"
   list_hint: 管理章节标记
   empty: 暂无章节。按 C 键或点击“+”在当前位置添加。

@@ -58,7 +58,7 @@ pub fn candidates(
     exclude: Option<ClipId>,
     playhead: Time,
 ) -> Vec<(Time, SnapKind)> {
-    candidates_with_exclusions(project, exclude, None, playhead)
+    candidates_with_exclusions(project, |id| Some(id) == exclude, None, playhead)
 }
 
 /// Builds the snap candidate list for dragging a chapter marker, excluding
@@ -68,12 +68,12 @@ pub fn candidates_for_chapter(
     exclude: ChapterId,
     playhead: Time,
 ) -> Vec<(Time, SnapKind)> {
-    candidates_with_exclusions(project, None, Some(exclude), playhead)
+    candidates_with_exclusions(project, |_| false, Some(exclude), playhead)
 }
 
-fn candidates_with_exclusions(
+pub(super) fn candidates_with_exclusions(
     project: &Project,
-    exclude_clip: Option<ClipId>,
+    exclude_clip: impl Fn(ClipId) -> bool,
     exclude_chapter: Option<ChapterId>,
     playhead: Time,
 ) -> Vec<(Time, SnapKind)> {
@@ -83,7 +83,7 @@ fn candidates_with_exclusions(
     ];
 
     for entry in project.clips() {
-        if Some(entry.clip.id) == exclude_clip {
+        if exclude_clip(entry.clip.id) {
             continue;
         }
         out.push((entry.clip.timeline_start, SnapKind::ClipEdge));

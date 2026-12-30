@@ -11,6 +11,7 @@ toolbar:
   export: Export
   undo: Undo
   redo: Redo
+  shortcuts: Keyboard shortcuts
   settings: Settings
   about: About
   split: Split
@@ -53,6 +54,28 @@ update:
   verify_failed: "Installer verification failed"
   storage_failed: "Cannot create temporary folder"
   launch_failed: "Cannot start installer"
+
+shortcuts:
+  close: Close
+  done: Done
+  title: "Keyboard shortcuts"
+  reset: "Restore defaults"
+  record: "Press a key (Esc to cancel)"
+  conflict: "Already assigned to {}"
+  play_pause: "Play / Pause"
+  split: "Split clip"
+  merge: "Merge clips"
+  delete: "Delete clip"
+  prev_cut: "Previous cut"
+  next_cut: "Next cut"
+  add_chapter: "Add chapter"
+  fit_timeline: "Fit timeline"
+  copy_clip: "Copy clip"
+  paste_clip: "Paste clip"
+  duplicate_clip: "Duplicate clip"
+  undo: "Undo"
+  redo: "Redo"
+  export: "Export"
 
 settings:
   arrows: "Arrow key step"
@@ -126,6 +149,8 @@ status:
   chapters_copied: "Copied {} chapter timestamps"
 
 media:
+  selected_count: "Selected clips: {}"
+  selected_duration: "Total duration: {}"
   sources: Media
   remove: Remove from project
   removed: Removed
@@ -158,10 +183,18 @@ media:
   audio_unavailable: Audio unavailable
 
 edit:
+  ungroup: "Ungroup"
+  close_gap: "Close this gap"
+  close_all: "Remove all gaps"
+  grouped: "Adjacent clips grouped (right-click to ungroup)"
+  merged: "Merged into a single clip"
+  snap_on: "Snapping on (click to disable)"
+  snap_off: "Snapping off (click to enable)"
   copy: Copy clip
   paste: Paste clip
   duplicate: Duplicate clip
-  duplicate_hint: Duplicate clip (Ctrl+D)
+  duplicate_hint: Duplicate clip
+  copied_many: Selected clips copied
   copied: Clip copied
   source_removed: The source was removed. Clip clipboard cleared.
   split: Split clip
@@ -179,8 +212,8 @@ edit:
   no_neighbour: No adjacent clip to merge with
   nothing_to_undo: Nothing to undo
   nothing_to_redo: Nothing to redo
-  split_hint: Split the selected clip at the playhead (S)
-  merge_hint: Merge with the neighbouring clip (M)
+  split_hint: Split the selected clip at the playhead
+  merge_hint: Merge with the neighbouring clip
 
 export:
   title: Export
@@ -306,7 +339,7 @@ cover:
 chapter:
   title: Chapters
   add: Add chapter
-  add_hint: Add a chapter at the playhead (C)
+  add_hint: Add a chapter at the playhead
   add_here: "Add chapter here ({})"
   list_hint: Manage chapter markers
   empty: No chapters yet. Press C or click “+” to add one at the playhead.

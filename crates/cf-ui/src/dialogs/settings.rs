@@ -19,8 +19,6 @@ pub fn show(ctx: &Context, p: &Palette, prefs: &mut Preferences) -> SettingsActi
     let before = prefs.clone();
     let mut close = false;
 
-    // Fit the body to the window so the dialog normally needs no scrollbar;
-    // only very short windows fall back to scrolling.
     let max_body = (ctx.content_rect().height() - 190.0).clamp(180.0, 600.0);
 
     let response = modal(Id::unique("clipforge_settings"), p).show(ctx, |ui| {

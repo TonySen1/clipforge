@@ -9,7 +9,7 @@ use cf_core::time::{Time, TimeRange};
 /// Pixel distance from the left edge of the track area to time zero.
 pub const TRACK_HEAD_WIDTH: f32 = 64.0;
 
-/// Normal zoom-out floor. Longer sequences can go below it to fit the viewport.
+/// Constructor floor before a project-specific fit scale is known.
 pub const MIN_PX_PER_SEC: f32 = 2.0;
 pub const MAX_PX_PER_SEC: f32 = 600.0;
 const FIT_FRACTION: f32 = 0.94;
@@ -71,19 +71,17 @@ impl TimelineView {
             .max(Time::ZERO)
     }
 
-    /// Clamps scrolling so the view never runs past `content_end`.
-    ///
-    /// At maximum scroll the end of the content sits at the right edge, which
-    /// is the conventional NLE behaviour; content shorter than the window
-    /// cannot scroll at all.
-    pub fn clamp_scroll(&mut self, content_end: Time) {
+    /// Reserve a quarter screen for dropping clips past the last frame.
+    pub fn max_scroll(&self, end: Time) -> Time {
         let visible = self.visible_duration();
-        let max_scroll = if content_end > visible {
-            content_end.saturating_sub(visible)
-        } else {
-            Time::ZERO
-        };
-        self.scroll = self.scroll.clamp(Time::ZERO, max_scroll);
+        if end <= visible {
+            return Time::ZERO;
+        }
+        end.saturating_sub(Time::from_secs(visible.as_secs_f64() * 0.75))
+    }
+
+    pub fn clamp_scroll(&mut self, content_end: Time) {
+        self.scroll = self.scroll.clamp(Time::ZERO, self.max_scroll(content_end));
     }
 
     pub fn scroll_by(&mut self, delta: Time, content_end: Time) {
@@ -94,7 +92,7 @@ impl TimelineView {
     /// Zooms around `anchor_x` so the time under the cursor stays put.
     pub fn zoom_at(&mut self, anchor_x: f32, factor: f32, content_end: Time) {
         let anchor_time = self.x_to_time(anchor_x);
-        let floor = self.fit_scale(content_end).min(MIN_PX_PER_SEC);
+        let floor = self.fit_scale(content_end) * 0.2;
         self.px_per_sec = (self.px_per_sec * factor).clamp(floor, MAX_PX_PER_SEC);
 
         // Put `anchor_time` back under `anchor_x` at the new scale.
@@ -301,16 +299,14 @@ mod tests {
         assert_eq!(view.px_per_sec, MAX_PX_PER_SEC);
 
         view.zoom_at(0.0, 0.00001, Time::from_secs(60.0));
-        assert_eq!(view.px_per_sec, MIN_PX_PER_SEC);
+        assert_eq!(view.px_per_sec, view.fit_scale(Time::from_secs(60.)) * 0.2);
     }
 
     #[test]
     fn scroll_is_clamped_to_content() {
         let mut view = view();
         view.scroll_by(Time::from_secs(1000.0), Time::from_secs(30.0));
-        // 30 s of content in a 20 s window leaves 10 s of scroll, minus the pad.
-        assert!(view.scroll <= Time::from_secs(10.0));
-        assert!(view.scroll >= Time::ZERO);
+        assert_eq!(view.scroll, Time::from_secs(15.));
     }
 
     #[test]
@@ -346,7 +342,9 @@ mod tests {
                 v.zoom_at(width * 0.6, 3., end);
                 assert!(!v.is_fitted(end));
                 v.zoom_at(width * 0.6, 0.01, end);
-                assert!(v.is_fitted(end));
+                assert!(!v.is_fitted(end));
+                assert!((v.time_to_x(end) - width * FIT_FRACTION * 0.2).abs() < 0.1);
+                assert_eq!(v.scroll, Time::ZERO);
             }
         }
     }
@@ -357,7 +355,20 @@ mod tests {
         v.scroll_by(end, end);
         v.layout(2000., end, false);
         assert_eq!(v.px_per_sec, 50.);
-        assert_eq!(v.scroll, Time::from_secs(60.));
+        assert_eq!(v.scroll, Time::from_secs(70.));
+    }
+
+    #[test]
+    fn subsecond_zoom_leaves_room_and_never_scrolls_empty_content() {
+        for end in [Time::ZERO, Time::from_secs(0.05)] {
+            let mut v = view();
+            v.fit(end);
+            let fit = v.px_per_sec;
+            v.zoom_at(v.width, 0.01, end);
+            assert_eq!(v.px_per_sec, fit * 0.2);
+            assert!(v.time_to_x(end) < v.width * 0.2);
+            assert_eq!(v.max_scroll(end), Time::ZERO);
+        }
     }
 
     #[test]

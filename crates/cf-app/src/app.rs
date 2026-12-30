@@ -14,7 +14,7 @@ use cf_core::media::export::{
 use cf_core::media::preview::SeekMode;
 use cf_core::{CoreError, History, MergeOutcome, Preferences, ThemeMode, TrimEdge};
 use cf_ui::dialogs::export::{self, ExportAction, ExportDialogState, RunningState};
-use cf_ui::dialogs::{about, settings};
+use cf_ui::dialogs::{about, settings, shortcuts};
 use cf_ui::fonts::FontSource;
 use cf_ui::i18n::{self, tr};
 use cf_ui::theme::{self, Metrics, Palette};
@@ -23,6 +23,7 @@ use cf_ui::widgets::transport::EditAvailability;
 use cf_ui::widgets::{self, TransportAction};
 use eframe::CreationContext;
 use egui::{Align, CentralPanel, Context, Frame, Layout, Margin, Panel, Stroke, TextureHandle, Ui};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -109,6 +110,8 @@ impl StatusMessage {
 
 pub struct ClipForgeApp {
     prefs: Preferences,
+    #[cfg(test)]
+    test_prefs_path: Option<PathBuf>,
     palette: Palette,
     font: FontSource,
 
@@ -120,6 +123,7 @@ pub struct ClipForgeApp {
     mark: Option<TextureHandle>,
 
     settings_open: bool,
+    shortcuts_open: bool,
     about_open: bool,
 
     status: StatusMessage,
@@ -141,7 +145,10 @@ pub struct ClipForgeApp {
     project: cf_core::Project,
     /// Clip last clicked, drawn with a selection highlight.
     selected_clip: Option<cf_core::ClipId>,
-    clip_clipboard: Option<cf_core::Clip>,
+    // The primary clip is also the anchor for Shift selection.
+    secondary_clips: BTreeSet<cf_core::ClipId>,
+    marquee: Option<widgets::timeline::Marquee>,
+    clip_clipboard: Option<Vec<cf_core::Clip>>,
     /// Which source the preview worker is currently pointed at.
     preview_source: Option<cf_core::SourceId>,
     /// Horizontal scroll and zoom of the timeline.
@@ -281,6 +288,8 @@ impl ClipForgeApp {
 
         Self {
             prefs,
+            #[cfg(test)]
+            test_prefs_path: None,
             palette,
             font,
             icons: cf_ui::icons::IconSet::load(ctx),
@@ -296,6 +305,7 @@ impl ClipForgeApp {
             update_due: Instant::now() + crate::update::STARTUP_DELAY,
             update_status: about::UpdateStatus::Idle,
             settings_open: false,
+            shortcuts_open: false,
             about_open: false,
             status: StatusMessage::Ready,
             status_until: None,
@@ -310,6 +320,8 @@ impl ClipForgeApp {
             engine_error: None,
             project: cf_core::Project::empty(),
             selected_clip: None,
+            secondary_clips: BTreeSet::new(),
+            marquee: None,
             clip_clipboard: None,
             preview_source: None,
             timeline_view: cf_ui::widgets::timeline_view::TimelineView::default(),
@@ -408,7 +420,13 @@ impl ClipForgeApp {
                 &self.icons,
                 cf_ui::icons::Icon::Export,
                 &tr("toolbar.export"),
-                &tr("toolbar.export"),
+                &format!(
+                    "{} ({})",
+                    tr("toolbar.export"),
+                    self.prefs
+                        .shortcuts
+                        .binding(cf_core::shortcuts::ShortcutAction::Export)
+                ),
                 can_export,
                 can_export,
             )
@@ -446,6 +464,20 @@ impl ClipForgeApp {
                 .clicked()
                 {
                     self.settings_open = true;
+                }
+
+                if widgets::controls::icon_button(
+                    ui,
+                    &p,
+                    &self.icons,
+                    cf_ui::icons::Icon::Keyboard,
+                    &tr("toolbar.shortcuts"),
+                    false,
+                    true,
+                )
+                .clicked()
+                {
+                    self.shortcuts_open = true;
                 }
 
                 let next_theme = self.prefs.theme.next();
@@ -571,43 +603,48 @@ impl ClipForgeApp {
         let duration = self.duration();
 
         let mut pick_requested = false;
-        let preview_area =
-            ui.allocate_ui(egui::vec2(ui.available_width(), preview_h), |ui| {
-                match (
-                    if self.shown_strip.is_some() {
-                        self.strip_texture.as_ref()
-                    } else {
-                        self.frame_texture.as_ref()
-                    },
-                    has_clips,
-                ) {
-                    (Some(texture), _) => {
-                        widgets::preview::preview_frame(ui, &p, texture, self.frame_aspect)
-                    }
-                    _ if has_clips && self.awaiting.is_some() => widgets::preview::preview_empty(
+        let preview_area = ui.allocate_ui(egui::vec2(ui.available_width(), preview_h), |ui| {
+            if has_clips && self.clip_under_playhead().is_none() {
+                let (rect, response) =
+                    ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 0., theme::GAP_FRAME);
+                return response;
+            }
+            match (
+                if self.shown_strip.is_some() {
+                    self.strip_texture.as_ref()
+                } else {
+                    self.frame_texture.as_ref()
+                },
+                has_clips,
+            ) {
+                (Some(texture), _) => {
+                    widgets::preview::preview_frame(ui, &p, texture, self.frame_aspect)
+                }
+                _ if has_clips && self.awaiting.is_some() => widgets::preview::preview_empty(
+                    ui,
+                    &p,
+                    &tr("preview.loading"),
+                    &tr("preview.loading_hint"),
+                    Some(&self.icons),
+                    false,
+                ),
+                _ => {
+                    let resp = widgets::preview::preview_empty(
                         ui,
                         &p,
-                        &tr("preview.loading"),
-                        &tr("preview.loading_hint"),
+                        &tr("preview.empty"),
+                        &tr("preview.hint"),
                         Some(&self.icons),
-                        false,
-                    ),
-                    _ => {
-                        let resp = widgets::preview::preview_empty(
-                            ui,
-                            &p,
-                            &tr("preview.empty"),
-                            &tr("preview.hint"),
-                            Some(&self.icons),
-                            true,
-                        );
-                        if resp.clicked() {
-                            pick_requested = true;
-                        }
-                        resp
+                        true,
+                    );
+                    if resp.clicked() {
+                        pick_requested = true;
                     }
+                    resp
                 }
-            });
+            }
+        });
         let preview_hovered =
             preview_area.inner.hovered() || ui.rect_contains_pointer(preview_area.response.rect);
         if has_clips {
@@ -691,14 +728,53 @@ impl ClipForgeApp {
         None
     }
 
+    fn selection(&self) -> BTreeSet<cf_core::ClipId> {
+        let mut ids = self.secondary_clips.clone();
+        ids.extend(self.selected_clip);
+        ids
+    }
+
+    fn select_only(&mut self, clip: Option<cf_core::ClipId>) {
+        self.secondary_clips.clear();
+        self.selected_clip = clip;
+    }
+
+    fn select_many(
+        &mut self,
+        mut ids: BTreeSet<cf_core::ClipId>,
+        primary: Option<cf_core::ClipId>,
+    ) {
+        self.selected_clip = primary
+            .filter(|id| ids.remove(id))
+            .or_else(|| ids.pop_first());
+        self.secondary_clips = ids;
+    }
+
+    fn range_select(&mut self, id: cf_core::ClipId) {
+        let Some(anchor) = self.selected_clip else {
+            self.select_only(Some(id));
+            return;
+        };
+        if let Some(track) = self.project.video_track() {
+            let index = |id| track.clips.iter().position(|c| c.id == id);
+            if let (Some(a), Some(b)) = (index(anchor), index(id)) {
+                self.secondary_clips = track.clips[a.min(b)..=a.max(b)]
+                    .iter()
+                    .map(|c| c.id)
+                    .filter(|&other| other != anchor)
+                    .collect();
+            }
+        }
+    }
+
     /// Syncs clip selection to whatever sits under the playhead when enabled.
     fn sync_selection_to_playhead(&mut self) {
         if !self.prefs.selection_follows_playhead {
             return;
         }
         let target = self.clip_under_playhead();
-        if self.selected_clip != target {
-            self.selected_clip = target;
+        if self.selected_clip != target || !self.secondary_clips.is_empty() {
+            self.select_only(target);
             if self.export_open {
                 self.refresh_export_plan();
             }
@@ -707,8 +783,11 @@ impl ClipForgeApp {
 
     /// Moves the playhead and updates auto-selection when enabled.
     fn set_playhead(&mut self, time: cf_core::Time) {
+        let previous = self.project.playhead;
         self.project.set_playhead(time);
-        self.sync_selection_to_playhead();
+        if previous != self.project.playhead {
+            self.sync_selection_to_playhead();
+        }
     }
 
     /// Steps the playhead by `steps` units using the same rules as `← / →`
@@ -733,8 +812,7 @@ impl ClipForgeApp {
             self.resume_after_scrub = false;
             self.scrubbing = false;
             self.pause_transport();
-            self.project.nudge_playhead(signed);
-            self.sync_selection_to_playhead();
+            self.set_playhead(self.project.playhead.saturating_add(signed));
             self.follow_playhead = true;
             self.request_seek(true);
         } else {
@@ -751,6 +829,7 @@ impl ClipForgeApp {
     fn handle_preview_wheel(&mut self, ui: &Ui, hovered: bool) {
         if !hovered
             || self.settings_open
+            || self.shortcuts_open
             || self.about_open
             || self.export_open
             || self.drag.is_some()
@@ -1996,6 +2075,17 @@ impl ClipForgeApp {
         }
     }
 
+    fn commit_timeline_edit(
+        &mut self,
+        label: &'static str,
+        edit: impl FnOnce(&mut cf_core::Project) -> Result<(), cf_core::EditError>,
+    ) {
+        match self.history.commit(&mut self.project, label, edit) {
+            Ok(()) => self.after_edit(),
+            Err(err) => self.notify(StatusMessage::EditFailed(err.to_string())),
+        }
+    }
+
     fn timeline_panel(&mut self, ui: &mut Ui) {
         use cf_ui::widgets::timeline::{timeline, TimelineAction, TimelineInput};
 
@@ -2022,6 +2112,7 @@ impl ClipForgeApp {
 
         self.timeline_view = view;
         let (actions, drawn_width) = {
+            let selection = self.selection();
             let mut input = TimelineInput {
                 can_paste: self.clip_clipboard.is_some(),
                 cover: self.cover.as_ref().map(|(_, tex)| tex),
@@ -2037,7 +2128,9 @@ impl ClipForgeApp {
                 view: &view,
                 project: &self.project,
                 playhead: self.project.playhead,
-                selected: self.selected_clip,
+                selected: &selection,
+                anchor: self.selected_clip,
+                marquee: self.marquee.as_ref(),
                 content_end,
                 preview_quality: self.prefs.preview_quality,
                 title: &tr("timeline.title"),
@@ -2046,6 +2139,8 @@ impl ClipForgeApp {
                 chapter_drag: self.chapter_drag.as_ref(),
                 chapter_edit: &mut self.chapter_edit,
                 scrubbing: self.scrubbing,
+                snapping: self.prefs.snapping,
+                shortcuts: &self.prefs.shortcuts,
                 edit: EditAvailability {
                     has_selection: self.selected_clip.is_some(),
                     can_undo: self.history.can_undo(),
@@ -2067,18 +2162,61 @@ impl ClipForgeApp {
                 TimelineAction::Seek { time, precise } => {
                     self.handle_timeline_seek(time, precise);
                 }
-                TimelineAction::Select(clip) => {
-                    if self.selected_clip != clip {
-                        self.selected_clip = clip;
-                        self.refresh_export_plan();
+                TimelineAction::Select(clip) => self.select_only(clip),
+                TimelineAction::ToggleClip(id) => {
+                    let mut ids = self.selection();
+                    if !ids.remove(&id) {
+                        ids.insert(id);
                     }
+                    self.select_many(ids, Some(id));
+                }
+                TimelineAction::SelectRange(id) => self.range_select(id),
+                TimelineAction::MarqueeStarted(state) => {
+                    self.stop_playback();
+                    self.marquee = Some(state);
+                }
+                TimelineAction::MarqueeSelection(ids, finished) => {
+                    self.select_many(ids, self.selected_clip);
+                    if finished {
+                        self.marquee = None;
+                    }
+                }
+                TimelineAction::MarqueeCancelled => {
+                    if let Some(state) = self.marquee.take() {
+                        self.select_many(state.original, state.anchor);
+                    }
+                }
+                TimelineAction::ToggleSnapping => {
+                    self.prefs.snapping = !self.prefs.snapping;
+                    self.persist_prefs();
+                }
+                TimelineAction::CloseGap(time) => {
+                    if self.project.gap_at(time).is_some() {
+                        self.commit_timeline_edit("edit.close_gap", |p| {
+                            p.close_gap_at(time);
+                            Ok(())
+                        });
+                    }
+                }
+                TimelineAction::CloseAllGaps => self.commit_timeline_edit("edit.close_all", |p| {
+                    p.close_all_gaps();
+                    Ok(())
+                }),
+                TimelineAction::Ungroup(id) => {
+                    self.commit_timeline_edit("edit.ungroup", |p| p.ungroup_clip(id))
                 }
                 TimelineAction::Scroll { dx_pixels } => {
                     let delta = cf_core::Time::from_secs(
                         (dx_pixels / self.timeline_view.px_per_sec) as f64,
                     );
                     let mut view = self.timeline_view;
-                    view.scroll_by(delta, content_end);
+                    if self.drag.as_ref().is_some_and(|d| d.edge == DragEdge::Body)
+                        && !self.fit_timeline
+                    {
+                        view.scroll = view.scroll.saturating_add(delta).max(cf_core::Time::ZERO);
+                    } else {
+                        view.scroll_by(delta, content_end);
+                    }
                     self.timeline_view = view;
                     self.follow_playhead = false;
                 }
@@ -2107,30 +2245,45 @@ impl ClipForgeApp {
                     clip,
                     edge,
                     grab_offset,
+                    press,
                 } => {
                     self.stop_playback();
-                    self.selected_clip = Some(clip);
-                    // Snapshot once: the whole drag becomes a single undo step.
+                    if !self.selection().contains(&clip) {
+                        self.select_only(Some(clip));
+                    }
+                    let moving = if edge == DragEdge::Body {
+                        self.project.moving_clips(&self.selection())
+                    } else {
+                        BTreeSet::from([clip])
+                    };
+                    let Some(grabbed) = self.project.clip(clip) else {
+                        continue;
+                    };
+                    let mut origin = grabbed.clip.timeline_start;
+                    let mut end = grabbed.clip.timeline_end();
+                    for entry in self.project.clips().filter(|e| moving.contains(&e.clip.id)) {
+                        origin = origin.min(entry.clip.timeline_start);
+                        end = end.max(entry.clip.timeline_end());
+                    }
+                    let grab_offset = grab_offset
+                        .saturating_add(grabbed.clip.timeline_start.saturating_sub(origin));
                     self.drag_before = Some(self.project.clone());
-                    // `preview_at` is always the clip's left edge. A body drag
-                    // reports the raw pointer time; converting here once means
-                    // every consumer (ghost drawing, commit) works in the same
-                    // space.
-                    let start = self
-                        .project
-                        .clip(clip)
-                        .map(|entry| entry.clip.timeline_start)
-                        .unwrap_or(cf_core::Time::ZERO);
                     self.drag = Some(DragState {
+                        moved: false,
                         clip,
                         edge,
+                        press,
+                        moving,
+                        origin,
+                        span: end.saturating_sub(origin),
                         grab_offset,
-                        preview_at: start,
+                        preview_at: origin,
                         snap: None,
                     });
                 }
                 TimelineAction::DragMoved { at, snap } => {
                     if let Some(drag) = &mut self.drag {
+                        drag.moved = true;
                         drag.preview_at = at;
                         drag.snap = snap.is_snapped().then_some(snap);
                     }
@@ -2303,7 +2456,7 @@ impl ClipForgeApp {
         let mut after = before.clone();
         let result = match drag.edge {
             DragEdge::Body => after
-                .move_group(drag.clip, target)
+                .move_clips_or_reorder(&drag.moving, target)
                 .map(|()| EditOutcome::Moved),
             DragEdge::Start => after
                 .trim_clip(drag.clip, TrimEdge::Start, target, frame_rate)
@@ -2321,8 +2474,7 @@ impl ClipForgeApp {
                 let label = outcome.label();
                 self.project = after;
                 self.history.push(label, before, self.project.clone());
-                self.reset_audio();
-                self.request_seek(false);
+                self.after_edit();
             }
             Err(err) => {
                 // Leave the project exactly as it was and say why.
@@ -2374,7 +2526,7 @@ impl ClipForgeApp {
                 if self.prefs.selection_follows_playhead {
                     self.sync_selection_to_playhead();
                 } else {
-                    self.selected_clip = Some(clip_id);
+                    self.select_only(Some(clip_id));
                 }
                 self.after_edit();
             }
@@ -2382,36 +2534,48 @@ impl ClipForgeApp {
         }
     }
 
-    fn selected_template(&self) -> Option<cf_core::Clip> {
-        Some(self.project.clip(self.selected_clip?)?.clip.clone())
+    fn selected_on_track(&self) -> impl DoubleEndedIterator<Item = &cf_core::Clip> {
+        self.project
+            .video_track()
+            .into_iter()
+            .flat_map(|t| &t.clips)
+            .filter(|c| self.selected_clip == Some(c.id) || self.secondary_clips.contains(&c.id))
     }
 
     fn copy_clip(&mut self) {
-        if let Some(template) = self.selected_template() {
-            self.clip_clipboard = Some(template);
-            self.notify(StatusMessage::ClipNotice("edit.copied"));
+        let clips: Vec<_> = self.selected_on_track().cloned().collect();
+        if !clips.is_empty() {
+            let notice = if clips.len() > 1 {
+                "edit.copied_many"
+            } else {
+                "edit.copied"
+            };
+            self.clip_clipboard = Some(clips);
+            self.notify(StatusMessage::ClipNotice(notice));
         }
     }
-
     fn paste_clip(&mut self) {
-        if let Some(template) = self.clip_clipboard.clone() {
-            self.insert_copy(template, "edit.paste");
+        if let Some(clips) = self.clip_clipboard.clone() {
+            self.insert_copy(clips, "edit.paste");
         }
     }
-
     fn duplicate_clip(&mut self) {
-        if let Some(template) = self.selected_template() {
-            self.insert_copy(template, "edit.duplicate");
-        }
+        self.insert_copy(
+            self.selected_on_track().cloned().collect(),
+            "edit.duplicate",
+        );
     }
-
-    fn insert_copy(&mut self, template: cf_core::Clip, label: &'static str) {
-        let after = self.selected_clip;
+    fn insert_copy(&mut self, clips: Vec<cf_core::Clip>, label: &'static str) {
+        if clips.is_empty() {
+            return;
+        }
+        let after = self.selected_on_track().next_back().map(|c| c.id);
         match self.history.commit(&mut self.project, label, |project| {
-            project.insert_clip_copy(&template, after)
+            project.insert_clip_copies(&clips, after)
         }) {
-            Ok(id) => {
-                self.selected_clip = Some(id);
+            Ok(ids) => {
+                let primary = ids.last().copied();
+                self.select_many(ids.into_iter().collect(), primary);
                 self.after_edit();
                 self.notify(StatusMessage::ClipNotice(label));
             }
@@ -2424,7 +2588,8 @@ impl ClipForgeApp {
     }
 
     fn delete_selected(&mut self) {
-        let Some(clip_id) = self.selected_clip else {
+        let ids = self.selection();
+        if ids.is_empty() {
             self.notify(StatusMessage::EditFailed(
                 tr("edit.select_first").to_string(),
             ));
@@ -2434,11 +2599,11 @@ impl ClipForgeApp {
         if self
             .history
             .commit(&mut self.project, "edit.delete", |project| {
-                project.delete_clip(clip_id)
+                project.delete_clips(&ids)
             })
             .is_ok()
         {
-            self.selected_clip = None;
+            self.select_only(None);
             self.after_edit();
         }
     }
@@ -2465,13 +2630,15 @@ impl ClipForgeApp {
                 project.merge_clips(left, right)
             }) {
             Ok(MergeOutcome::Merged { kept, .. }) => {
-                self.selected_clip = Some(kept);
+                self.select_only(Some(kept));
                 self.after_edit();
+                self.notify(StatusMessage::ClipNotice("edit.merged"));
             }
             Ok(MergeOutcome::Grouped { .. }) => {
                 // Both clips survive and are now grouped; keep the selection.
-                self.selected_clip = Some(clip_id);
+                self.select_only(Some(clip_id));
                 self.after_edit();
+                self.notify(StatusMessage::ClipNotice("edit.grouped"));
             }
             Err(err) => self.notify(StatusMessage::EditFailed(err.to_string())),
         }
@@ -2487,7 +2654,7 @@ impl ClipForgeApp {
                     .selected_clip
                     .is_some_and(|id| self.project.clip(id).is_none())
                 {
-                    self.selected_clip = None;
+                    self.select_only(None);
                 }
                 if self.project.playhead != before_playhead {
                     self.sync_selection_to_playhead();
@@ -2509,7 +2676,7 @@ impl ClipForgeApp {
                     .selected_clip
                     .is_some_and(|id| self.project.clip(id).is_none())
                 {
-                    self.selected_clip = None;
+                    self.select_only(None);
                 }
                 if self.project.playhead != before_playhead {
                     self.sync_selection_to_playhead();
@@ -2526,6 +2693,8 @@ impl ClipForgeApp {
     /// Shared post-edit bookkeeping: clamp the playhead, refresh the frame,
     /// and recompute the export plan (the clip shape may have changed).
     fn after_edit(&mut self) {
+        self.secondary_clips
+            .retain(|id| self.project.clip(*id).is_some());
         self.chapter_edit = None;
         let duration = self.duration();
         let playhead = self.project.playhead;
@@ -2586,121 +2755,91 @@ impl ClipForgeApp {
 
     /// Keyboard shortcuts. Ignored while a modal is open or a drag is running.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        use egui::{Event, Key, Modifiers};
-
+        use cf_core::shortcuts::{ShortcutAction::*, ShortcutKey};
+        if self.shortcuts_open && shortcuts::recording(ctx) {
+            return;
+        }
         if ctx.egui_wants_keyboard_input() {
             Self::text_clipboard_shortcuts(ctx);
             return;
         }
         if self.settings_open
+            || self.shortcuts_open
             || self.about_open
+            || self.export_open
+            || self.scrubbing
             || self.drag.is_some()
             || self.chapter_drag.is_some()
+            || self.marquee.is_some()
+            || ctx.dragged_id().is_some()
         {
             return;
         }
-        if !self.export_open && !self.scrubbing && ctx.dragged_id().is_none() {
-            // Preserve ordering and repeated presses within a single frame.
-            let mut keys = Vec::new();
-            ctx.input_mut(|i| {
-                i.events.retain(|event| {
-                    let Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } = event
-                    else {
-                        return true;
-                    };
-                    if matches!(key, Key::C | Key::V | Key::D)
-                        && (modifiers.command_only() || *modifiers == Modifiers::CTRL)
-                    {
-                        keys.push(*key);
-                        return false;
-                    }
-                    true
-                })
-            });
-            for key in keys {
-                match key {
-                    Key::C => self.copy_clip(),
-                    Key::V => self.paste_clip(),
-                    Key::D => self.duplicate_clip(),
-                    _ => unreachable!(),
+        // Preserve event order, including multiple presses in a single frame.
+        let mut commands = Vec::new();
+        ctx.input_mut(|i| {
+            i.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let Some(binding) = cf_ui::shortcuts::binding(*key, *modifiers) else {
+                    return true;
+                };
+                let action = self.prefs.shortcuts.resolve(binding);
+                if action.is_none()
+                    && (binding.ctrl
+                        || binding.alt
+                        || !matches!(
+                            binding.key,
+                            ShortcutKey::ArrowLeft | ShortcutKey::ArrowRight
+                        ))
+                {
+                    return true;
                 }
+                commands.push((action, binding));
+                false
+            })
+        });
+        for (action, binding) in commands {
+            match action {
+                Some(PlayPause) if self.playing_preview => self.stop_playback(),
+                Some(PlayPause) => self.start_playback(),
+                Some(Split) => self.split_at_playhead(),
+                Some(Merge) => self.merge_selected(),
+                Some(Delete) => self.delete_selected(),
+                Some(PrevCut) => self.jump_to_clip_edge(true),
+                Some(NextCut) => self.jump_to_clip_edge(false),
+                Some(AddChapter) => self.add_chapter_at_playhead(),
+                Some(FitTimeline) => {
+                    self.fit_timeline = true;
+                    self.follow_playhead = false;
+                }
+                Some(CopyClip) => self.copy_clip(),
+                Some(PasteClip) => self.paste_clip(),
+                Some(DuplicateClip) => self.duplicate_clip(),
+                Some(Undo) => self.undo(),
+                Some(Redo) => self.redo(),
+                Some(Export) => {
+                    if self.export_running.is_none() {
+                        self.open_export();
+                    }
+                    break;
+                }
+                None => self.step_playhead(
+                    if binding.key == ShortcutKey::ArrowLeft {
+                        -1
+                    } else {
+                        1
+                    },
+                    binding.shift,
+                ),
             }
-        }
-
-        if !self.export_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backslash)) {
-            self.fit_timeline = true;
-            self.follow_playhead = false;
-        }
-
-        // `consume_key` matches the exact modifier set, so Ctrl+Shift+Z cannot
-        // be swallowed by the Ctrl+Z branch and vice versa.
-        let (space, split, delete, undo, redo, merge, chapter, arrow, jump_start, jump_end) = ctx
-            .input_mut(|i| {
-                let arrow = [Modifiers::SHIFT, Modifiers::NONE]
-                    .into_iter()
-                    .find_map(|mods| {
-                        [Key::ArrowLeft, Key::ArrowRight]
-                            .into_iter()
-                            .find(|&key| i.consume_key(mods, key))
-                            .map(|key| (key, mods.shift))
-                    });
-                (
-                    i.consume_key(Modifiers::NONE, Key::Space),
-                    i.consume_key(Modifiers::NONE, Key::S),
-                    i.consume_key(Modifiers::NONE, Key::Delete)
-                        || i.consume_key(Modifiers::NONE, Key::Backspace),
-                    i.consume_key(Modifiers::COMMAND, Key::Z),
-                    i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z),
-                    i.consume_key(Modifiers::NONE, Key::M),
-                    !self.export_open && i.consume_key(Modifiers::NONE, Key::C),
-                    arrow,
-                    // Up/Down jump to the ends of the clip under the playhead,
-                    // Home/End to the ends of the whole timeline.
-                    i.consume_key(Modifiers::NONE, Key::ArrowUp),
-                    i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                )
-            });
-
-        if space {
-            if self.playing_preview {
-                self.stop_playback();
-            } else {
-                self.start_playback();
-            }
-        }
-        if split {
-            self.split_at_playhead();
-        }
-        if delete {
-            self.delete_selected();
-        }
-        if undo {
-            self.undo();
-        }
-        if redo {
-            self.redo();
-        }
-        if merge {
-            self.merge_selected();
-        }
-        if chapter {
-            self.add_chapter_at_playhead();
-        }
-
-        if let Some((key, shift)) = arrow {
-            self.step_playhead(if key == Key::ArrowLeft { -1 } else { 1 }, shift);
-        }
-
-        if jump_start {
-            self.jump_to_clip_edge(true);
-        }
-        if jump_end {
-            self.jump_to_clip_edge(false);
         }
     }
 
@@ -2739,7 +2878,7 @@ impl ClipForgeApp {
             self.frame_texture = None;
         }
 
-        self.selected_clip = None;
+        self.select_only(None);
         self.history
             .push("edit.delete", before, self.project.clone());
         self.refresh_export_plan();
@@ -2756,8 +2895,9 @@ impl ClipForgeApp {
         self.cover_removed = false;
         self.smart_enabled = true;
         // Keep source IDs monotonic for outstanding imports and thumbnails.
-        self.selected_clip = None;
+        self.select_only(None);
         self.history = History::default();
+        self.marquee = None;
         self.drag = None;
         self.drag_before = None;
         self.scrubbing = false;
@@ -2795,28 +2935,29 @@ impl ClipForgeApp {
         }
     }
 
-    /// Up/Down move the playhead to the start/end of the clip it is inside.
-    ///
-    /// Falls back to the timeline ends when the playhead sits in a gap, so the
-    /// keys always do something predictable.
+    /// Seek to the strictly previous or next boundary, including gap edges.
     fn jump_to_clip_edge(&mut self, start: bool) {
         let Some(track) = self.project.video_track() else {
             return;
         };
-        let target = track
-            .clip_at(self.project.playhead)
-            .map(|clip| {
-                if start {
-                    clip.timeline_start
-                } else {
-                    clip.timeline_end()
-                }
-            })
-            .unwrap_or(if start {
-                cf_core::Time::ZERO
-            } else {
-                self.project.duration()
-            });
+        let end = self.duration();
+        let mut cuts = vec![cf_core::Time::ZERO, end];
+        cuts.extend(
+            track
+                .clips
+                .iter()
+                .flat_map(|clip| [clip.timeline_start, clip.timeline_end()]),
+        );
+        cuts.sort_unstable();
+        cuts.dedup();
+        let at = self.project.playhead;
+        let target = if start {
+            cuts[cuts.partition_point(|&t| t < at).saturating_sub(1)]
+        } else {
+            cuts.get(cuts.partition_point(|&t| t <= at))
+                .copied()
+                .unwrap_or(end)
+        };
 
         self.seek_keeping_playback(target, true);
     }
@@ -2879,6 +3020,20 @@ impl ClipForgeApp {
         ui.add_space(14.0);
         widgets::controls::section_label(ui, &p, &tr("media.metadata"));
         ui.add_space(6.0);
+
+        if !self.secondary_clips.is_empty() {
+            let total = self
+                .selected_on_track()
+                .fold(cf_core::Time::ZERO, |sum, c| {
+                    sum.saturating_add(c.duration())
+                });
+            ui.label(
+                tr("media.selected_count")
+                    .replace("{}", &(self.secondary_clips.len() + 1).to_string()),
+            );
+            ui.label(tr("media.selected_duration").replace("{}", &total.to_string()));
+            return;
+        }
 
         // Detail panel follows the selected clip's source.
         let selected = self
@@ -3260,7 +3415,7 @@ impl ClipForgeApp {
                         .map(|entry| entry.clip.timeline_start)
                         .unwrap_or(cf_core::Time::ZERO);
 
-                    self.selected_clip = Some(clip_id);
+                    self.select_only(Some(clip_id));
                     self.pause_transport();
                     self.project.set_playhead(start);
                     // Fit the view once, when the first clip arrives.
@@ -3307,6 +3462,11 @@ impl ClipForgeApp {
     }
 
     fn persist_prefs(&self) {
+        #[cfg(test)]
+        if let Some(path) = &self.test_prefs_path {
+            self.prefs.save_to(path).unwrap();
+            return;
+        }
         if let Err(err) = self.prefs.save() {
             log::warn!("failed to save preferences: {err}");
         }
@@ -3387,7 +3547,7 @@ impl ClipForgeApp {
 
     fn draw_drop_overlay(&self, ctx: &Context) {
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        if hovering && !self.settings_open && !self.about_open {
+        if hovering && !self.settings_open && !self.shortcuts_open && !self.about_open {
             widgets::drop_overlay::drop_overlay(
                 ctx,
                 &self.palette,
@@ -3398,6 +3558,15 @@ impl ClipForgeApp {
     }
 
     fn dialogs(&mut self, ctx: &Context) {
+        if self.shortcuts_open {
+            let before = self.prefs.shortcuts.clone();
+            self.shortcuts_open = !shortcuts::show(ctx, &self.palette, &mut self.prefs.shortcuts);
+            if before != self.prefs.shortcuts {
+                self.persist_prefs();
+                self.notify(StatusMessage::SettingsSaved);
+            }
+        }
+
         if self.settings_open {
             let p = self.palette;
             let was_follow = self.prefs.selection_follows_playhead;
@@ -3758,6 +3927,713 @@ mod project_tests {
             cf_core::KeyframeIndex::new(vec![cf_core::Time::ZERO]),
         )));
         id
+    }
+
+    mod timeline_input {
+        use super::*;
+        use cf_core::Time;
+        use egui::{pos2, vec2, Event, Key, Modifiers, PointerButton as Button, Pos2, Rect};
+
+        struct Harness {
+            ctx: Context,
+            app: ClipForgeApp,
+            clock: f64,
+            body: Rect,
+            magnet: Pos2,
+            bar: Pos2,
+            _dir: tempfile::TempDir,
+        }
+        impl Harness {
+            fn new(count: usize) -> Self {
+                let ctx = Context::default();
+                let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+                let dir = tempfile::tempdir().unwrap();
+                app.test_prefs_path = Some(dir.path().join("prefs.json"));
+                for i in 0..count {
+                    add_video(&mut app, &format!("clip{i}.mp4"));
+                }
+                let mut h = Self {
+                    ctx,
+                    app,
+                    clock: 0.,
+                    body: Rect::NOTHING,
+                    magnet: Pos2::ZERO,
+                    bar: Pos2::ZERO,
+                    _dir: dir,
+                };
+                h.frame(vec![]);
+                h.frame(vec![]);
+                h
+            }
+            fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+                self.clock += 0.05;
+                let mut out = self.ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            vec2(
+                                1200.,
+                                if self.app.settings_open || self.app.shortcuts_open {
+                                    950.
+                                } else {
+                                    380.
+                                },
+                            ),
+                        )),
+                        time: Some(self.clock),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        self.app.handle_shortcuts(&self.ctx);
+                        ui.allocate_ui(vec2(ui.available_width(), Metrics::TOOLBAR_HEIGHT), |ui| {
+                            self.app.toolbar(&self.ctx, ui);
+                        });
+                        let id = ui.scope_id();
+                        self.app.timeline_panel(ui);
+                        if self.app.settings_open || self.app.shortcuts_open {
+                            self.app.dialogs(&self.ctx);
+                        }
+                        self.body = self
+                            .ctx
+                            .read_response(id.with("timeline_body"))
+                            .unwrap()
+                            .rect;
+                        self.magnet = self
+                            .ctx
+                            .read_response(id.with("timeline_magnet"))
+                            .unwrap()
+                            .rect
+                            .center();
+                        self.bar = self
+                            .ctx
+                            .read_response(id.with("timeline_scroll"))
+                            .unwrap()
+                            .rect
+                            .center();
+                    },
+                );
+                out.textures_delta.clear();
+                out
+            }
+            fn at(&self, seconds: f64) -> Pos2 {
+                pos2(
+                    self.body.right() - self.app.timeline_view.width
+                        + self.app.timeline_view.time_to_x(Time::from_secs(seconds)),
+                    self.body.top() + 65.,
+                )
+            }
+            fn button(&mut self, pos: Pos2, button: Button, pressed: bool) {
+                self.frame(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            fn drag(&mut self, start: Pos2, end: Pos2, button: Button) {
+                self.button(start, button, true);
+                self.frame(vec![Event::PointerMoved(end)]);
+                self.button(end, button, false);
+            }
+            fn click(&mut self, pos: Pos2, button: Button) {
+                self.button(pos, button, true);
+                self.button(pos, button, false);
+                self.frame(vec![]);
+            }
+            fn key(&mut self, key: Key, modifiers: Modifiers) {
+                for pressed in [true, false] {
+                    self.frame(vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }]);
+                }
+            }
+            fn dialog_text(&mut self, label: &str) -> Option<Pos2> {
+                self.frame(vec![])
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t)
+                            if t.galley.text() == label && shape.clip_rect.contains(t.pos) =>
+                        {
+                            Some(t.pos + t.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+            }
+            fn click_dialog_text(&mut self, label: &str) {
+                let pos = self
+                    .dialog_text(label)
+                    .unwrap_or_else(|| panic!("missing {label}"));
+                self.click(pos, Button::Primary);
+            }
+            fn click_toolbar_icon(&mut self, icon: cf_ui::icons::Icon) {
+                let texture = self.app.icons.get(icon).unwrap().id();
+                let center = self
+                    .frame(vec![])
+                    .shapes
+                    .into_iter()
+                    .find_map(|shape| match shape.shape {
+                        egui::Shape::Mesh(mesh) if mesh.texture_id == texture => {
+                            Some(mesh.calc_bounds().center())
+                        }
+                        _ => None,
+                    })
+                    .expect("toolbar icon");
+                #[cfg(windows)]
+                {
+                    let scale = self.ctx.pixels_per_point();
+                    let width = (1200. * scale) as i32;
+                    let y = (center.y * scale) as i32;
+                    assert!(!crate::title_bar::is_caption(
+                        (center.x * scale) as i32,
+                        y,
+                        width
+                    ));
+                    assert!(crate::title_bar::is_caption(width / 2, y, width));
+                }
+                self.click(center, Button::Primary);
+                for _ in 0..4 {
+                    self.frame(vec![]);
+                }
+            }
+            fn modified_press(&mut self, pos: Pos2, modifiers: Modifiers) {
+                self.frame(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: Button::Primary,
+                        pressed: true,
+                        modifiers,
+                    },
+                ]);
+            }
+            fn modified_click(&mut self, time: f64, mods: Modifiers) {
+                let pos = self.at(time);
+                self.modified_press(pos, mods);
+                self.button(pos, Button::Primary, false);
+                self.frame(vec![]);
+            }
+            fn ids(&self) -> Vec<cf_core::ClipId> {
+                self.app
+                    .project
+                    .video_track()
+                    .unwrap()
+                    .clips
+                    .iter()
+                    .map(|c| c.id)
+                    .collect()
+            }
+            fn menu(&mut self, at: f64, key: &'static str) {
+                self.click(self.at(at), Button::Secondary);
+                let out = self.frame(vec![]);
+                let label = tr(key);
+                let pos = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.pos + t.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing menu item {key}"));
+                self.click(pos, Button::Primary);
+            }
+            fn start(&self, i: usize) -> Time {
+                self.app.project.video_track().unwrap().clips[i].timeline_start
+            }
+            fn zoom(&mut self, factor: f32) {
+                self.frame(vec![Event::PointerMoved(self.at(0.)), Event::Zoom(factor)]);
+                self.frame(vec![]);
+            }
+        }
+
+        #[test]
+        fn settings_and_shortcuts_are_independent() {
+            let mut h = Harness::new(1);
+            h.click_toolbar_icon(cf_ui::icons::Icon::Settings);
+            assert!(h.app.settings_open && !h.app.shortcuts_open);
+            assert!(h.dialog_text(&tr("settings.title")).is_some());
+            assert!(h.dialog_text(&tr("shortcuts.title")).is_none());
+            h.click_dialog_text(&tr("settings.done"));
+            assert!(!h.app.settings_open);
+            h.click_toolbar_icon(cf_ui::icons::Icon::Keyboard);
+            assert!(h.dialog_text(&tr("shortcuts.title")).is_some());
+            let panel = h.frame(vec![]);
+            for action in cf_core::shortcuts::ShortcutAction::ALL {
+                let name = cf_ui::shortcuts::label(action);
+                assert!(panel.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==name && s.clip_rect.contains(t.pos))),"missing {name}");
+            }
+            h.key(Key::E, Modifiers::COMMAND);
+            assert!(!h.app.export_open);
+            h.key(Key::Escape, Modifiers::NONE);
+            assert!(!h.app.shortcuts_open);
+        }
+
+        #[test]
+        fn shortcut_panel_record_cancel_persist_and_reset() {
+            use cf_core::shortcuts::{ShortcutAction::*, ShortcutKey, ShortcutMap};
+            let mut h = Harness::new(1);
+            h.app.set_playhead(Time::from_secs(2.));
+            h.click_toolbar_icon(cf_ui::icons::Icon::Keyboard);
+            assert!(h.app.shortcuts_open && !h.app.settings_open);
+            h.click_dialog_text("M");
+            assert!(shortcuts::recording(&h.ctx));
+            h.key(Key::ControlLeft, Modifiers::CTRL);
+            assert!(shortcuts::recording(&h.ctx));
+            h.key(Key::S, Modifiers::NONE);
+            let conflict = tr("shortcuts.conflict").replace("{}", &tr("shortcuts.split"));
+            assert!(h.dialog_text(&conflict).is_some());
+            assert_eq!(
+                h.app.prefs.shortcuts.binding(Merge),
+                Merge.default_binding()
+            );
+            assert_eq!(h.app.project.clips().count(), 1);
+            h.key(Key::Escape, Modifiers::NONE);
+            assert!(h.app.shortcuts_open && !shortcuts::recording(&h.ctx));
+            h.click_dialog_text("S");
+            h.key(Key::K, Modifiers::NONE);
+            assert!(!shortcuts::recording(&h.ctx));
+            let path = h.app.test_prefs_path.clone().unwrap();
+            assert_eq!(
+                Preferences::load_from(&path)
+                    .unwrap()
+                    .shortcuts
+                    .binding(Split)
+                    .key,
+                ShortcutKey::K
+            );
+            assert!(h.dialog_text("K").is_some());
+            h.click_dialog_text(&tr("shortcuts.done"));
+            assert!(!h.app.shortcuts_open);
+            h.key(Key::S, Modifiers::NONE);
+            assert_eq!(h.app.project.clips().count(), 1);
+            h.key(Key::K, Modifiers::NONE);
+            assert_eq!(h.app.project.clips().count(), 2);
+            h.click_toolbar_icon(cf_ui::icons::Icon::Keyboard);
+            assert!(h.app.shortcuts_open && !h.app.settings_open);
+            h.click_dialog_text("M");
+            h.key(Key::K, Modifiers::NONE);
+            assert!(h.dialog_text(&conflict).is_some());
+            h.click_dialog_text(&tr("shortcuts.reset"));
+            assert!(!shortcuts::recording(&h.ctx));
+            assert!(h.dialog_text(&conflict).is_none());
+            assert_eq!(h.app.prefs.shortcuts, ShortcutMap::default());
+            assert_eq!(
+                Preferences::load_from(&path).unwrap().shortcuts,
+                ShortcutMap::default()
+            );
+        }
+
+        #[test]
+        fn shortcut_exact_modifiers_and_export() {
+            let mut h = Harness::new(1);
+            h.app.set_playhead(Time::from_secs(2.));
+            h.key(Key::S, Modifiers::SHIFT);
+            h.key(Key::S, Modifiers::ALT);
+            assert_eq!(h.app.project.clips().count(), 1);
+            let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+            h.key(Key::C, ctrl);
+            assert!(h.app.clip_clipboard.is_some());
+            assert!(h.app.project.chapters.is_empty());
+            h.key(Key::C, Modifiers::NONE);
+            assert_eq!(h.app.project.chapters.len(), 1);
+            h.key(Key::Z, ctrl);
+            assert!(h.app.project.chapters.is_empty());
+            h.key(Key::Z, ctrl | Modifiers::SHIFT);
+            assert_eq!(h.app.project.chapters.len(), 1);
+            h.key(Key::E, ctrl);
+            assert!(h.app.export_open);
+        }
+
+        #[test]
+        fn batch_marquee_reorder_and_cancel() {
+            let mut h = Harness::new(3);
+            let ids = h.ids();
+            let before = h.app.project.clone();
+            let start = h.at(12.4) + vec2(0., 50.);
+            let end = h.at(5.);
+            h.button(start, Button::Primary, true);
+            h.frame(vec![Event::PointerMoved(end)]);
+            let pair = BTreeSet::from([ids[1], ids[2]]);
+            assert_eq!(h.app.selection(), pair);
+            h.button(end, Button::Primary, false);
+            h.button(h.at(10.), Button::Primary, true);
+            assert_eq!(h.app.drag.as_ref().unwrap().moving, pair);
+            h.frame(vec![Event::PointerMoved(h.at(6.))]);
+            assert_eq!(h.app.drag.as_ref().unwrap().preview_at, Time::ZERO);
+            h.key(Key::Escape, Modifiers::NONE);
+            h.button(h.at(6.), Button::Primary, false);
+            assert_eq!(h.app.project, before);
+            assert_eq!(h.app.selection(), pair);
+            h.drag(h.at(6.), h.at(2.), Button::Primary);
+            assert_eq!(h.ids(), [ids[1], ids[2], ids[0]]);
+            assert_eq!(h.app.history.len(), 1);
+            h.key(Key::Z, Modifiers::COMMAND);
+            assert_eq!(h.app.project, before);
+            h.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+            assert_eq!(h.ids(), [ids[1], ids[2], ids[0]]);
+        }
+
+        #[test]
+        fn batch_modifiers_marquee_and_playhead() {
+            let mut h = Harness::new(3);
+            let ids = h.ids();
+            h.click(h.at(2.), Button::Primary);
+            h.modified_click(10., Modifiers::CTRL);
+            assert_eq!(h.app.selection(), BTreeSet::from([ids[0], ids[2]]));
+            h.modified_click(10., Modifiers::CTRL);
+            assert_eq!(h.app.selection(), BTreeSet::from([ids[0]]));
+            h.modified_click(10., Modifiers::SHIFT);
+            assert_eq!(h.app.selection().len(), 3);
+            h.click(h.at(6.), Button::Primary);
+            assert_eq!(h.app.selection(), BTreeSet::from([ids[1]]));
+            let blank = h.at(12.4) + vec2(0., 50.);
+            h.modified_press(blank, Modifiers::CTRL);
+            h.frame(vec![Event::PointerMoved(h.at(10.))]);
+            assert_eq!(h.app.selection(), BTreeSet::from([ids[1], ids[2]]));
+            h.key(Key::Escape, Modifiers::NONE);
+            h.button(h.at(10.), Button::Primary, false);
+            assert_eq!(h.app.selection(), BTreeSet::from([ids[1]]));
+            h.click(blank, Button::Primary);
+            assert!(h.app.selection().is_empty());
+            h.drag(blank, h.at(5.), Button::Primary);
+            h.key(Key::ArrowUp, Modifiers::NONE);
+            assert_eq!(h.app.selection().len(), 2);
+            h.key(Key::ArrowRight, Modifiers::NONE);
+            assert_eq!(h.app.selection(), BTreeSet::from([ids[0]]));
+        }
+
+        #[test]
+        fn batch_clipboard_delete_and_history() {
+            let mut h = Harness::new(3);
+            let ids = h.ids();
+            h.click(h.at(6.), Button::Primary);
+            h.modified_click(2., Modifiers::CTRL);
+            h.key(Key::C, Modifiers::COMMAND);
+            let before = h.app.project.clone();
+            h.key(Key::V, Modifiers::COMMAND);
+            let pasted = h.app.project.clone();
+            let clips = &pasted.video_track().unwrap().clips;
+            assert_eq!(clips.len(), 5);
+            assert_eq!(clips[4].id, ids[2]);
+            assert_eq!(clips[2].source_id, clips[0].source_id);
+            assert_eq!(clips[3].source_id, clips[1].source_id);
+            assert_eq!(
+                h.app.selection(),
+                BTreeSet::from([clips[2].id, clips[3].id])
+            );
+            h.key(Key::D, Modifiers::COMMAND);
+            assert_eq!(h.ids().len(), 7);
+            assert_eq!(h.app.selection().len(), 2);
+            h.key(Key::Delete, Modifiers::NONE);
+            assert_eq!(h.ids().len(), 5);
+            h.key(Key::Z, Modifiers::COMMAND);
+            assert_eq!(h.ids().len(), 7);
+            h.key(Key::Z, Modifiers::COMMAND);
+            assert_eq!(h.app.project, pasted);
+            h.key(Key::Z, Modifiers::COMMAND);
+            assert_eq!(h.app.project, before);
+            h.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+            assert_eq!(h.app.project, pasted);
+            h.click(h.at(2.), Button::Primary);
+            h.modified_click(6., Modifiers::CTRL);
+            h.menu(2., "edit.delete");
+            assert_eq!(h.ids().len(), 3);
+            h.key(Key::Z, Modifiers::COMMAND);
+            assert_eq!(h.app.project, pasted);
+        }
+
+        #[test]
+        fn batch_trim_summary_and_export() {
+            let mut h = Harness::new(3);
+            h.click(h.at(2.), Button::Primary);
+            h.modified_click(6., Modifiers::CTRL);
+            let original = h.app.project.clone();
+            h.drag(h.at(4.) - vec2(2., 0.), h.at(3.), Button::Primary);
+            let clips = &h.app.project.video_track().unwrap().clips;
+            assert_eq!(clips[0].timeline_end(), Time::from_secs(3.));
+            assert_eq!(clips[1..], original.video_track().unwrap().clips[1..]);
+            assert_eq!(h.app.selection().len(), 2);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000., 850.));
+            let mut out = h.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| h.app.media_sidebar(ui),
+            );
+            out.textures_delta.clear();
+            for label in [
+                tr("media.selected_count").replace("{}", "2"),
+                tr("media.selected_duration").replace("{}", &Time::from_secs(7.).to_string()),
+            ] {
+                assert!(out
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label)));
+            }
+            h.key(Key::E, Modifiers::COMMAND);
+            for _ in 0..2 {
+                let mut out = h.ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |_| h.app.export_dialog(&h.ctx),
+                );
+                out.textures_delta.clear();
+                assert!(h.app.export_open);
+            }
+            assert_eq!(h.app.selection().len(), 2);
+        }
+
+        #[test]
+        fn batch_gap_preview_is_black() {
+            let mut h = Harness::new(2);
+            h.app.project.video_track_mut().unwrap().clips[1].timeline_start = Time::from_secs(6.);
+            h.frame(vec![]);
+            h.click(h.at(5.) - vec2(0., 55.), Button::Primary);
+            h.drag(h.at(10.3) + vec2(0., 40.), h.at(1.), Button::Primary);
+            assert_eq!(h.app.selection().len(), 2);
+            assert_eq!(h.app.clip_under_playhead(), None);
+            let mut out = h.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 500.))),
+                    ..Default::default()
+                },
+                |ui| h.app.preview_panel(ui),
+            );
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r) if r.fill==theme::GAP_FRAME && r.rect.height()>300.)));
+            assert!(!out.shapes.iter().any(
+                |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==tr("preview.empty"))
+            ));
+        }
+
+        #[test]
+        fn inactive_scrollbar_does_not_seek_or_select() {
+            for count in [0, 1] {
+                let mut h = Harness::new(count);
+                h.app.selected_clip = None;
+                h.drag(h.bar, h.bar + vec2(120., -125.), Button::Primary);
+                assert_eq!(h.app.timeline_view.scroll, Time::ZERO);
+                assert_eq!(h.app.project.playhead, Time::ZERO);
+                assert_eq!(h.app.selected_clip, None);
+                assert!(!h.app.history.can_undo());
+            }
+        }
+
+        #[test]
+        fn zoom_out_and_move_past_end() {
+            let mut h = Harness::new(1);
+            let fit = h.app.timeline_view.px_per_sec;
+            h.zoom(0.1);
+            assert!((h.app.timeline_view.px_per_sec - fit / 5.).abs() < 0.01);
+            assert!(h.at(14.).x < h.body.right());
+            h.drag(h.at(2.), h.at(12.), Button::Primary);
+            assert_eq!(h.start(0), Time::from_secs(10.));
+            h.key(Key::Z, Modifiers::COMMAND);
+            assert_eq!(h.start(0), Time::ZERO);
+        }
+
+        #[test]
+        fn scroll_pan_and_hold_at_edges() {
+            let mut h = Harness::new(1);
+            h.zoom(3.);
+            let initial = h.app.selected_clip;
+            let thumb = pos2(h.at(0.).x + 50., h.bar.y);
+            h.drag(thumb, thumb + vec2(120., 0.), Button::Primary);
+            let first = h.app.timeline_view.scroll;
+            assert!(first > Time::ZERO);
+            h.click(h.bar + vec2(100., 0.), Button::Primary);
+            assert!(h.app.timeline_view.scroll > first);
+            let middle = h.body.center();
+            let prev = h.app.timeline_view.scroll;
+            h.drag(middle, middle + vec2(100., 0.), Button::Middle);
+            assert!(h.app.timeline_view.scroll < prev);
+            assert_eq!(h.app.selected_clip, initial);
+            assert_eq!(h.app.project.playhead, Time::ZERO);
+            assert!(!h.app.history.can_undo());
+            h.click(pos2(middle.x, h.body.top() + 10.), Button::Primary);
+            for scrub in [true, false] {
+                let y = h.body.top() + 65.;
+                let edge = pos2(
+                    if scrub {
+                        h.body.right() + 5.
+                    } else {
+                        h.body.left() + 65.
+                    },
+                    y,
+                );
+                h.button(pos2(middle.x, y), Button::Primary, true);
+                assert_eq!(h.app.scrubbing, scrub);
+                assert_eq!(h.app.drag.is_some(), !scrub);
+                h.frame(vec![Event::PointerMoved(edge)]);
+                let scroll = h.app.timeline_view.scroll;
+                let position = |h: &Harness| {
+                    if scrub {
+                        h.app.project.playhead
+                    } else {
+                        h.app.drag.as_ref().unwrap().preview_at
+                    }
+                };
+                let before = position(&h);
+                for _ in 0..4 {
+                    h.frame(vec![]);
+                }
+                if scrub {
+                    assert!(h.app.timeline_view.scroll > scroll);
+                    assert!(position(&h) > before);
+                } else {
+                    assert!(h.app.timeline_view.scroll < scroll);
+                }
+                h.button(edge, Button::Primary, false);
+                assert!(!h.app.scrubbing && h.app.drag.is_none());
+            }
+        }
+
+        #[test]
+        fn magnetic_drag_and_preference() {
+            let mut h = Harness::new(2);
+            let from = h.at(6.);
+            let to = from + vec2(6., 0.);
+            h.drag(from, to, Button::Primary);
+            assert_eq!(h.start(1), Time::from_secs(4.));
+            h.click(h.magnet, Button::Primary);
+            assert!(!h.app.prefs.snapping);
+            assert!(
+                !Preferences::load_from(h.app.test_prefs_path.as_ref().unwrap())
+                    .unwrap()
+                    .snapping
+            );
+            h.drag(from, to, Button::Primary);
+            assert!(h.start(1) > Time::from_secs(4.));
+            h.click(h.magnet, Button::Primary);
+            assert!(h.app.prefs.snapping);
+            h.drag(to, from + vec2(3., 0.), Button::Primary);
+            assert_eq!(h.start(1), Time::from_secs(4.));
+        }
+
+        #[test]
+        fn snap_switch_controls_scrub_chapter_and_trim() {
+            for enabled in [true, false] {
+                let mut h = Harness::new(2);
+                if !enabled {
+                    h.click(h.magnet, Button::Primary);
+                }
+                let near = h.at(4.) - vec2(5., 0.);
+                let seam = Time::from_secs(4.);
+                h.drag(
+                    h.at(2.) - vec2(0., 55.),
+                    near - vec2(0., 55.),
+                    Button::Primary,
+                );
+                let expected = if enabled {
+                    seam
+                } else {
+                    h.app.timeline_view.x_to_time(near.x - h.at(0.).x)
+                };
+                assert_eq!(h.app.project.playhead, expected);
+                h.click(h.at(1.) - vec2(0., 55.), Button::Primary);
+                h.app
+                    .project
+                    .add_chapter(Time::from_secs(2.), "chapter".into());
+                h.frame(vec![]);
+                h.drag(
+                    h.at(2.) - vec2(0., 45.),
+                    near - vec2(0., 45.),
+                    Button::Primary,
+                );
+                assert_eq!(h.app.project.chapters[0].time, expected);
+                assert_eq!(h.app.project.playhead, Time::from_secs(1.));
+                h.drag(h.at(4.) - vec2(2., 0.), near, Button::Primary);
+                let end = h.app.project.video_track().unwrap().clips[0].timeline_end();
+                assert_eq!(end, expected);
+            }
+        }
+
+        #[test]
+        fn gap_menu_history_and_chapters() {
+            let mut h = Harness::new(2);
+            let p = &mut h.app.project;
+            let clips = &mut p.video_track_mut().unwrap().clips;
+            clips[0].timeline_start = Time::from_secs(2.);
+            clips[1].timeline_start = Time::from_secs(8.);
+            p.add_chapter(Time::from_secs(9.), "scene".into());
+            p.set_playhead(Time::from_secs(11.));
+            h.frame(vec![]);
+            for (key, at, shift) in [("edit.close_gap", 7., 2.), ("edit.close_all", 3., 4.)] {
+                let before = h.app.project.clone();
+                h.menu(at, key);
+                let after = h.app.project.clone();
+                assert_eq!(h.start(1), Time::from_secs(8. - shift));
+                assert_eq!(after.chapters[0].time, Time::from_secs(9. - shift));
+                assert_eq!(after.playhead, Time::from_secs(11. - shift));
+                h.key(Key::Z, Modifiers::COMMAND);
+                assert_eq!(h.app.project, before);
+                h.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+                assert_eq!(h.app.project, after);
+                h.key(Key::Z, Modifiers::COMMAND);
+            }
+        }
+
+        #[test]
+        fn merge_split_ungroup_and_move_independently() {
+            let mut h = Harness::new(2);
+            h.key(Key::M, Modifiers::NONE);
+            assert!(matches!(
+                h.app.status,
+                StatusMessage::ClipNotice("edit.grouped")
+            ));
+            h.menu(5., "edit.ungroup");
+            assert!(h.app.project.clips().all(|c| c.clip.group.is_none()));
+            h.drag(h.at(6.), h.at(6.3), Button::Primary);
+            assert_eq!(h.start(0), Time::ZERO);
+            assert!(h.start(1) > Time::from_secs(4.));
+            h.key(Key::Z, Modifiers::COMMAND);
+            h.key(Key::Z, Modifiers::COMMAND);
+            assert!(h.app.project.clips().all(|c| c.clip.group.is_some()));
+            h.click(h.at(6.) - vec2(0., 55.), Button::Primary);
+            h.key(Key::S, Modifiers::NONE);
+            assert_eq!(h.app.project.clips().count(), 3);
+            assert!(h.app.project.clips().all(|c| c.clip.group.is_none()));
+            h.drag(h.at(7.), h.at(7.3), Button::Primary);
+            assert_eq!(h.start(1), Time::from_secs(4.));
+            assert!(h.start(2) > Time::from_secs(6.));
+            h.key(Key::Z, Modifiers::COMMAND);
+            h.click(h.at(7.), Button::Primary);
+            h.key(Key::M, Modifiers::NONE);
+            assert!(matches!(
+                h.app.status,
+                StatusMessage::ClipNotice("edit.merged")
+            ));
+            assert_eq!(h.app.project.clips().count(), 2);
+        }
+
+        #[test]
+        fn traverse_every_cut_in_both_directions() {
+            let mut h = Harness::new(3);
+            h.app.project.video_track_mut().unwrap().clips[2].timeline_start = Time::from_secs(10.);
+            for (keys, expected) in [
+                ([Key::ArrowDown, Key::PageDown], [4., 8., 10., 14., 14.]),
+                ([Key::PageUp, Key::ArrowUp], [10., 8., 4., 0., 0.]),
+            ] {
+                for (i, t) in expected.into_iter().enumerate() {
+                    h.key(keys[i % 2], Modifiers::NONE);
+                    assert_eq!(h.app.project.playhead, Time::from_secs(t));
+                    assert!(!h.app.playing_preview);
+                }
+            }
+        }
     }
 
     #[test]
@@ -4735,6 +5611,12 @@ mod project_tests {
             Time(1_000_000 + frame.micros())
         );
         // Wheel while a modal is open is ignored.
+        app.shortcuts_open = true;
+        assert_eq!(
+            run_wheel(&mut app, inside, egui::vec2(0., -1.), Modifiers::NONE),
+            Time(1_000_000 + frame.micros())
+        );
+        app.shortcuts_open = false;
         app.settings_open = true;
         assert_eq!(
             run_wheel(&mut app, inside, egui::vec2(0.0, -1.0), Modifiers::NONE),

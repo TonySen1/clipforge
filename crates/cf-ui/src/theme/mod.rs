@@ -148,6 +148,9 @@ pub fn visuals(p: &Palette) -> Visuals {
     v
 }
 
+/// Empty video frames stay black in both themes.
+pub const GAP_FRAME: egui::Color32 = egui::Color32::BLACK;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -7,6 +7,7 @@ pub mod domain;
 pub mod error;
 pub mod media;
 pub mod prefs;
+pub mod shortcuts;
 pub mod time;
 pub mod version;
 

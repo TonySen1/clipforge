@@ -34,6 +34,7 @@ pub enum Icon {
     Capture,
     Import,
     Export,
+    Keyboard,
     Settings,
     Info,
     ThemeLight,
@@ -42,7 +43,7 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Split,
         Self::Merge,
         Self::Duplicate,
@@ -65,6 +66,7 @@ impl Icon {
         Self::Capture,
         Self::Import,
         Self::Export,
+        Self::Keyboard,
         Self::Settings,
         Self::Info,
         Self::ThemeLight,
@@ -96,6 +98,7 @@ impl Icon {
             Self::Capture => "capture",
             Self::Import => "import",
             Self::Export => "export",
+            Self::Keyboard => "keyboard",
             Self::Settings => "settings",
             Self::Info => "info",
             Self::ThemeLight => "theme-light",
@@ -132,6 +135,7 @@ impl Icon {
             Self::Capture => include_bytes!("../../../assets/icons/ui-png/capture-64.png"),
             Self::Import => include_bytes!("../../../assets/icons/ui-png/import-64.png"),
             Self::Export => include_bytes!("../../../assets/icons/ui-png/export-64.png"),
+            Self::Keyboard => include_bytes!("../../../assets/icons/ui-png/keyboard-64.png"),
             Self::Settings => include_bytes!("../../../assets/icons/ui-png/settings-64.png"),
             Self::Info => include_bytes!("../../../assets/icons/ui-png/info-64.png"),
             Self::ThemeLight => include_bytes!("../../../assets/icons/ui-png/theme-light-64.png"),

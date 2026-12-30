@@ -291,6 +291,52 @@ impl Project {
         out
     }
 
+    /// Half-open holes before video clips. Trailing workspace is never a gap.
+    pub fn gaps(&self) -> impl Iterator<Item = (Time, Time)> + '_ {
+        self.video_track()
+            .into_iter()
+            .flat_map(|track| &track.clips)
+            .scan(Time::ZERO, |cursor, clip| {
+                let start = *cursor;
+                *cursor = clip.timeline_end();
+                Some((start, clip.timeline_start))
+            })
+            .filter(|(start, end)| start < end)
+    }
+
+    pub fn gap_at(&self, time: Time) -> Option<(Time, Time)> {
+        self.gaps()
+            .find(|&(start, end)| start <= time && time < end)
+    }
+
+    pub fn close_gap_at(&mut self, time: Time) -> bool {
+        let Some((start, end)) = self.gap_at(time) else {
+            return false;
+        };
+        let shift = |t: Time| t.saturating_sub(t.clamp(start, end).saturating_sub(start));
+        for track in &mut self.tracks {
+            for clip in &mut track.clips {
+                if clip.timeline_start >= end {
+                    clip.timeline_start = shift(clip.timeline_start);
+                }
+            }
+        }
+        for chapter in &mut self.chapters {
+            chapter.time = shift(chapter.time);
+        }
+        self.sort_chapters();
+        self.set_playhead(shift(self.playhead));
+        true
+    }
+
+    pub fn close_all_gaps(&mut self) {
+        let playhead = self.gaps().fold(self.playhead, |time, (start, end)| {
+            time.saturating_sub(self.playhead.clamp(start, end).saturating_sub(start))
+        });
+        *self = self.without_gaps();
+        self.set_playhead(playhead);
+    }
+
     pub fn chapter(&self, id: ChapterId) -> Option<&Chapter> {
         self.chapters.iter().find(|c| c.id == id)
     }
@@ -611,6 +657,28 @@ mod tests {
         assert_eq!(project.chapters.len(), 1);
         assert!(project.clear_chapters());
         assert!(project.chapters.is_empty());
+    }
+
+    #[test]
+    fn close_gaps_handles_leading_interior_and_trailing_positions() {
+        let mut p = project_with(&[3., 4.]);
+        let t = Time::from_secs;
+        let clips = &mut p.video_track_mut().unwrap().clips;
+        clips[0].timeline_start = t(2.);
+        clips[1].timeline_start = t(8.);
+        p.set_playhead(t(10.));
+        p.add_chapter(t(6.), "gap".into());
+        p.add_chapter(t(9.), "scene".into());
+        assert!(!p.close_gap_at(t(12.)));
+        assert!(!p.close_gap_at(t(8.)));
+        assert!(p.close_gap_at(t(5.)));
+        assert_eq!(p.chapters[0].time, t(5.));
+        assert_eq!(p.chapters[1].time, t(6.));
+        assert_eq!(p.playhead, t(7.));
+        p.close_all_gaps();
+        assert_eq!(p.playhead, t(5.));
+        assert_eq!(p.chapters[1].time, t(4.));
+        assert!(p.gaps().next().is_none());
     }
 
     #[test]
