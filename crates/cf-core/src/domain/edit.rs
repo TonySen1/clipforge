@@ -23,10 +23,18 @@ use std::fmt;
 pub enum EditError {
     /// The referenced clip is not in the project.
     NotFound(ClipId),
+    MissingSource(crate::SourceId),
+    MissingVideoTrack,
     /// The cut point is not strictly inside the clip.
-    SplitOutsideClip { clip: ClipId, at: Time },
+    SplitOutsideClip {
+        clip: ClipId,
+        at: Time,
+    },
     /// The result would be shorter than one frame.
-    TooShort { clip: ClipId, min: Time },
+    TooShort {
+        clip: ClipId,
+        min: Time,
+    },
     /// The clip would run past the end of its source.
     PastSourceEnd {
         clip: ClipId,
@@ -34,20 +42,35 @@ pub enum EditError {
         source_duration: Time,
     },
     /// The clip would start before the beginning of its source.
-    BeforeSourceStart { clip: ClipId },
+    BeforeSourceStart {
+        clip: ClipId,
+    },
     /// The target position would overlap another clip on the track.
-    Overlap { clip: ClipId, other: ClipId },
+    Overlap {
+        clip: ClipId,
+        other: ClipId,
+    },
     /// The target position would place the clip before time zero.
-    NegativeStart { clip: ClipId },
+    NegativeStart {
+        clip: ClipId,
+    },
     /// Merge needs two clips that actually touch.
-    NotAdjacent { left: ClipId, right: ClipId },
+    NotAdjacent {
+        left: ClipId,
+        right: ClipId,
+    },
     /// Merge needs two clips from the same source and contiguous source range.
-    NotMergeable { left: ClipId, right: ClipId },
+    NotMergeable {
+        left: ClipId,
+        right: ClipId,
+    },
 }
 
 impl fmt::Display for EditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingSource(id) => write!(f, "source {} not found", id.0),
+            Self::MissingVideoTrack => f.write_str("missing video track"),
             Self::NotFound(id) => write!(f, "clip {} not found", id.0),
             Self::SplitOutsideClip { clip, at } => {
                 write!(f, "cannot split clip {} at {at}", clip.0)
@@ -99,6 +122,49 @@ pub enum MergeOutcome {
 }
 
 impl Project {
+    /// Insert a detached copy after a video clip, or at the video end.
+    pub fn insert_clip_copy(
+        &mut self,
+        template: &Clip,
+        after: Option<ClipId>,
+    ) -> Result<ClipId, EditError> {
+        if self.source(template.source_id).is_none() {
+            return Err(EditError::MissingSource(template.source_id));
+        }
+        let track = self.video_track().ok_or(EditError::MissingVideoTrack)?;
+        let at = match after {
+            Some(id) => track
+                .clip(id)
+                .ok_or(EditError::NotFound(id))?
+                .timeline_end(),
+            None => track.end(),
+        };
+        let duration = template.duration();
+        let id = self.alloc_clip_id();
+        for clip in self.tracks.iter_mut().flat_map(|track| &mut track.clips) {
+            if clip.timeline_start >= at {
+                clip.timeline_start = clip.timeline_start.saturating_add(duration);
+            }
+        }
+        for chapter in &mut self.chapters {
+            if chapter.time >= at {
+                chapter.time = chapter.time.saturating_add(duration);
+            }
+        }
+        let track = self.video_track_mut().expect("video track checked above");
+        let index = track.clips.partition_point(|clip| clip.timeline_start < at);
+        track.clips.insert(
+            index,
+            Clip {
+                id,
+                timeline_start: at,
+                group: None,
+                ..template.clone()
+            },
+        );
+        Ok(id)
+    }
+
     /// Splits a clip at a timeline position, producing two clips that together
     /// cover exactly the original range.
     ///
@@ -540,6 +606,72 @@ mod tests {
     }
 
     // --- split ---------------------------------------------------------
+
+    #[test]
+    fn ripple_copies_and_chapters_round_trip_in_one_step() {
+        let mut p = project_with(&[2., 3., 4.]);
+        let left = first_clip(&p);
+        let mut template = clip(&p, left);
+        template.group = Some(7);
+        template.source_in = Time::from_secs(1.);
+        for t in [1., 2., 6.] {
+            p.add_chapter(Time::from_secs(t), String::new());
+        }
+        let mut history = crate::History::default();
+        let mut anchor = left;
+        for _ in 0..2 {
+            let id = history
+                .commit(&mut p, "edit.paste", |p| {
+                    p.insert_clip_copy(&template, Some(anchor))
+                })
+                .unwrap();
+            assert_ne!(anchor, id);
+            assert_eq!(
+                clip(&p, id),
+                Clip {
+                    id,
+                    group: None,
+                    timeline_start: clip(&p, anchor).timeline_end(),
+                    ..template.clone()
+                }
+            );
+            anchor = id;
+        }
+        let starts = |p: &Project| {
+            p.video_track()
+                .unwrap()
+                .clips
+                .iter()
+                .map(|c| c.timeline_start)
+                .collect::<Vec<_>>()
+        };
+        let times = |p: &Project| p.chapters.iter().map(|c| c.time).collect::<Vec<_>>();
+        assert_eq!(starts(&p), [0., 2., 3., 4., 7.].map(Time::from_secs));
+        assert_eq!(times(&p), [1., 4., 8.].map(Time::from_secs));
+        history.undo(&mut p);
+        assert_eq!(starts(&p), [0., 2., 3., 6.].map(Time::from_secs));
+        assert_eq!(times(&p), [1., 3., 7.].map(Time::from_secs));
+        history.redo(&mut p);
+        assert_eq!(starts(&p), [0., 2., 3., 4., 7.].map(Time::from_secs));
+        assert_eq!(times(&p), [1., 4., 8.].map(Time::from_secs));
+    }
+
+    #[test]
+    fn append_copy_to_empty_then_populated_track_and_reject_removed_source() {
+        let mut p = project_with(&[2.]);
+        let template = clip(&p, first_clip(&p));
+        p.delete_clip(template.id).unwrap();
+        for t in [0., 2.] {
+            let id = p.insert_clip_copy(&template, None).unwrap();
+            assert_eq!(clip(&p, id).timeline_start, Time::from_secs(t));
+        }
+        p.remove_source(template.source_id);
+        assert_eq!(
+            p.insert_clip_copy(&template, None),
+            Err(EditError::MissingSource(template.source_id))
+        );
+        assert_eq!(p.clips().count(), 0);
+    }
 
     #[test]
     fn split_produces_two_contiguous_clips() {

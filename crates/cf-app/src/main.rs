@@ -29,6 +29,8 @@ fn main() -> eframe::Result {
         .collect();
 
     let options = eframe::NativeOptions {
+        // Deliver Ctrl+V even when the system clipboard is empty.
+        clipboard_shortcuts: false,
         viewport: egui::ViewportBuilder::default()
             .with_title("ClipForge")
             .with_decorations(!cfg!(windows))

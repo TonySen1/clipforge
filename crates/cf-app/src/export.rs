@@ -3,9 +3,8 @@
 //! Runs one job at a time on a background thread. Two shapes:
 //!
 //! * **Lossless, one segment** — a single `-c copy` invocation.
-//! * **Lossless, many segments** — each segment is copied into an MPEG-TS
+//! * **Lossless, many segments** — each segment is copied into a native
 //!   intermediate, then the `concat` demuxer joins them with `-c copy`.
-//!   MPEG-TS is used because it concatenates without an index rewrite.
 //! * **Precise** — one invocation with a `-filter_complex` graph.
 //!
 //! Invariants for every shape:
@@ -22,8 +21,8 @@ use crate::cover::Attachment;
 use cf_core::media::export::{
     build_lossless_command_with_chapters, build_precise_command_for,
     build_precise_command_with_chapters, cleanup_temp, container_for, finalize_output, temp_path,
-    write_ffmetadata_file, ExportChapter, GraphStreams, LosslessPlan, PrecisePlan, PreciseSettings,
-    Segment, SmartCutPlan, TimelinePiece, VideoCodecChoice,
+    write_ffmetadata_file, ExportChapter, GraphStreams, LosslessCut, LosslessPlan, PrecisePlan,
+    PreciseSettings, Segment, SmartCutPlan, TimelinePiece, VideoCodecChoice,
 };
 use cf_core::media::ffmpeg::{hidden_command, FfmpegInstall};
 use cf_core::media::progress::{percent, stderr_summary, ProgressParser};
@@ -57,13 +56,13 @@ pub enum ExportJob {
         plan: LosslessPlan,
         has_audio: bool,
     },
-    /// Several segments, each copied to TS then concatenated.
+    /// Several segments, each stream-copied then concatenated.
     LosslessConcat {
         label: String,
         install: Arc<FfmpegInstall>,
         sources: Vec<JobSource>,
         /// One entry per output segment; order is export order.
-        segments: Vec<Segment>,
+        segments: Vec<LosslessCut>,
         output: PathBuf,
         total: Time,
     },
@@ -544,7 +543,7 @@ fn run_lossless_single(
 fn run_lossless_concat(
     install: &FfmpegInstall,
     sources: &[JobSource],
-    segments: &[Segment],
+    segments: &[LosslessCut],
     total: Time,
     temp: &Path,
     output: &Path,
@@ -575,30 +574,43 @@ fn run_lossless_concat(
     let mut log = String::new();
     let mut completed = Time::ZERO;
 
+    let format = match container_for(output) {
+        Some("mp4" | "mov") => "mp4",
+        Some("matroska") => "matroska",
+        Some("webm") => "webm",
+        _ => "mpegts",
+    };
     for (index, segment) in segments.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             let _ = std::fs::remove_dir_all(&work_dir);
             return JobResult::Cancelled;
         }
 
-        let Some(path) = paths.get(&segment.source_id) else {
+        let Some(path) = paths.get(&segment.requested.source_id) else {
             let _ = std::fs::remove_dir_all(&work_dir);
             return JobResult::Failed {
                 detail: format!("segment {index} refers to an unknown source"),
                 log_tail: log,
             };
         };
-        let has_audio = audio.get(&segment.source_id).copied().unwrap_or(false);
+        let has_audio = audio
+            .get(&segment.requested.source_id)
+            .copied()
+            .unwrap_or(false);
 
-        let segment_path = work_dir.join(format!("seg{index:03}.ts"));
+        let segment_path = work_dir.join(format!("seg{index:03}.{format}"));
         let mut cmd = hidden_command(&install.ffmpeg);
         cmd.args(["-hide_banner", "-nostdin", "-y", "-ss"])
-            .arg(format!("{:.6}", segment.source_in.as_secs_f64()))
+            .arg(format!("{:.6}", segment.start.as_secs_f64()))
             .arg("-i")
-            .arg(path)
-            .args(["-t"])
-            .arg(format!("{:.6}", segment.duration().as_secs_f64()))
-            .args(["-map", "0:v:0"]);
+            .arg(path);
+        segment.limit_command(&mut cmd);
+        // Input seeking may include audio from the video decoder's preroll.
+        // Do not let those packets move the concat origin ahead of the video.
+        if has_audio {
+            cmd.args(["-bsf:a", "noise=drop='lt(pts,0)'"]);
+        }
+        cmd.args(["-map", "0:v:0", "-map_chapters", "-1"]);
 
         if has_audio {
             cmd.args(["-map", "0:a:0?"]);
@@ -607,12 +619,8 @@ fn run_lossless_concat(
         cmd.args([
             "-c",
             "copy",
-            "-avoid_negative_ts",
-            "make_zero",
-            // MPEG-TS concatenates without an index rewrite, which is what
-            // makes this intermediate format worth the extra pass.
             "-f",
-            "mpegts",
+            format,
             "-progress",
             "pipe:1",
             "-nostats",
@@ -626,7 +634,12 @@ fn run_lossless_concat(
             JobResult::Succeeded { log_tail } => {
                 log.push_str(&log_tail);
                 completed = completed.saturating_add(segment.duration());
-                list.push_str(&format!("file '{}'\n", concat_escape(&segment_path)));
+                // AAC packet rounding must not set the next video origin.
+                list.push_str(&format!(
+                    "file '{}'\nduration {:.6}\n",
+                    concat_escape(&segment_path),
+                    segment.duration().as_secs_f64()
+                ));
             }
             other => {
                 let _ = std::fs::remove_dir_all(&work_dir);
@@ -672,15 +685,7 @@ fn run_lossless_concat(
     } else {
         cmd.args(["-map_chapters", "-1"]);
     }
-    cmd.args([
-        "-c",
-        "copy",
-        "-avoid_negative_ts",
-        "make_zero",
-        "-progress",
-        "pipe:1",
-        "-nostats",
-    ]);
+    cmd.args(["-c", "copy", "-progress", "pipe:1", "-nostats"]);
 
     if let Some(container) = container_for(output) {
         cmd.args(["-f", container]);
@@ -1775,16 +1780,213 @@ fn forward_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cf_core::media::export::LosslessPlan;
+    fn frame_checksums(engine: &FfmpegInstall, file: &Path) -> Vec<String> {
+        let result = hidden_command(&engine.ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(file)
+            .args([
+                "-map",
+                "0:v:0",
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "framecrc",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.split(',').nth(5).unwrap().trim().to_owned())
+            .collect()
+    }
 
-    fn plan(seconds: f64) -> LosslessPlan {
-        LosslessPlan {
-            real_start: Time::ZERO,
-            real_end: Time::from_secs(seconds),
-            start_drift: Time::ZERO,
-            end_drift: Time::ZERO,
-            real_duration: Time::from_secs(seconds),
-            blocker: None,
+    #[test]
+    #[ignore = "requires FFmpeg, libx264 and AAC"]
+    fn lossless_gop_seams() {
+        use cf_core::media::{discover, export::plan_lossless_segments, keyframes, probe};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(discover(None).unwrap().0);
+        let step = 1001.0 / 30000.0;
+        for bf in [0, 2] {
+            let path = dir.path().join(format!("src-{bf}.mp4"));
+            assert!(hidden_command(&engine.ffmpeg)
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x180:rate=30000/1001:duration=4.004",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=sample_rate=48000:duration=4.004",
+                    "-c:v",
+                    "libx264",
+                    "-g",
+                    "30",
+                    "-sc_threshold",
+                    "0",
+                    "-bf",
+                    &bf.to_string(),
+                    "-c:a",
+                    "aac"
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success());
+            let info = probe::probe(&engine, &path).unwrap();
+            assert_eq!(info.video.has_b_frames, bf);
+            let mut project = cf_core::Project::empty();
+            let id = project.alloc_source_id();
+            project.add_source(cf_core::MediaSource::new(
+                id,
+                info,
+                keyframes::probe(&engine, &path).unwrap(),
+            ));
+            let original = frame_checksums(&engine, &path);
+            for (start, n) in [(0., 3), (1.001, 2), (1.001, 1), (3.003, 2)] {
+                let output = dir.path().join(format!("out-{bf}-{start}-{n}.mp4"));
+                let length = if start == 0. { 0.72 } else { 0.86 };
+                let parts = (0..n)
+                    .map(|i| Segment {
+                        source_id: id,
+                        source_in: Time::from_secs(if start == 0. { 0.14 } else { start }),
+                        source_out: Time::from_secs(start + 0.86),
+                        timeline_start: Time::from_secs(i as f64 * length),
+                        timeline_end: Time::from_secs((i + 1) as f64 * length),
+                    })
+                    .collect::<Vec<_>>();
+                let plan = plan_lossless_segments(&project, &parts, &output).unwrap();
+                let job = if n == 1 {
+                    ExportJob::LosslessSingle {
+                        label: "single".into(),
+                        install: engine.clone(),
+                        source: path.clone(),
+                        whole_mp4: false,
+                        output: output.clone(),
+                        plan,
+                        has_audio: true,
+                    }
+                } else {
+                    ExportJob::LosslessConcat {
+                        label: "concat".into(),
+                        install: engine.clone(),
+                        sources: vec![JobSource {
+                            id,
+                            path: path.clone(),
+                            has_audio: true,
+                        }],
+                        segments: plan.cuts,
+                        output: output.clone(),
+                        total: plan.real_duration,
+                    }
+                };
+                let (tx, rx) = mpsc::channel();
+                let mut chapters = vec![];
+                let cover = if n == 2 && start < 2. {
+                    let image = dir.path().join("cover.png");
+                    image::RgbImage::new(320, 180).save(&image).unwrap();
+                    chapters.push(ExportChapter {
+                        start: Time::ZERO,
+                        end: Time::from_secs(2.002),
+                        title: "Test".into(),
+                    });
+                    Some(Attachment::Custom(
+                        crate::cover::prepare(crate::cover::Input::File(image))
+                            .unwrap()
+                            .folder,
+                    ))
+                } else {
+                    None
+                };
+                run_job(
+                    job,
+                    cover,
+                    chapters,
+                    Arc::new(AtomicBool::new(false)),
+                    tx,
+                    egui::Context::default(),
+                );
+                let last = rx.try_iter().last().unwrap();
+                let ExportEvent::Succeeded { log_tail, .. } = last else {
+                    panic!("{last:?}")
+                };
+                assert!(
+                    !log_tail.to_lowercase().contains("non-monoton"),
+                    "timestamp discontinuity on bf={bf} start={start}"
+                );
+                let result = hidden_command(&engine.ffprobe)
+                    .args(["-v","error","-show_entries",
+                        "frame=media_type,key_frame,pts_time,duration_time:stream=codec_type,duration",
+                        "-of","json"])
+                    .arg(&output).output().unwrap();
+                assert!(
+                    result.status.success() && result.stderr.is_empty(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+                let frames = json["frames"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|f| f["media_type"] == "video" && !f["pts_time"].is_null())
+                    .collect::<Vec<_>>();
+                let streams = json["streams"].as_array().unwrap();
+                let duration = |kind: &str| {
+                    streams.iter().find(|s| s["codec_type"] == kind).unwrap()["duration"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<f64>()
+                        .unwrap()
+                };
+                let drift = (duration("video") - duration("audio")).abs();
+                eprintln!(
+                    "bf={bf} start={start} n={n} frames={} drift={drift}",
+                    frames.len()
+                );
+                assert_eq!(frames.len(), 30 * n);
+                assert!(drift < step);
+                let base = (start / step).round() as usize;
+                let decoded = frame_checksums(&engine, &output);
+                assert_eq!(decoded.len(), frames.len());
+                for (i, checksum) in decoded.iter().enumerate() {
+                    assert_eq!(
+                        checksum,
+                        &original[base + i % 30],
+                        "unexpected picture at frame {i}"
+                    );
+                }
+                let first = frames[0]["pts_time"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap();
+                for (i, f) in frames.iter().enumerate() {
+                    assert_eq!(f["key_frame"] == 1, i % 30 == 0, "frame {i}");
+                    let pts = f["pts_time"].as_str().unwrap().parse::<f64>().unwrap();
+                    let d = f["duration_time"].as_str().unwrap().parse::<f64>().unwrap();
+                    assert!(
+                        (pts - first - i as f64 * step).abs() < 0.001 && (d - step).abs() < 0.001,
+                        "{i} {pts} {d}"
+                    );
+                }
+                if n == 2 && start < 2. {
+                    let info = probe::probe(&engine, &output).unwrap();
+                    assert_eq!(info.chapters.len(), 1);
+                    assert!(info.cover_index().is_some());
+                }
+            }
         }
     }
 
@@ -1974,8 +2176,7 @@ mod tests {
 
     #[test]
     fn progress_percent_matches_the_plan_duration() {
-        let job_plan = plan(10.0);
-        assert_eq!(percent(Time::from_secs(5.0), job_plan.real_duration), 50.0);
+        assert_eq!(percent(Time::from_secs(5.0), Time::from_secs(10.0)), 50.0);
     }
 
     #[test]

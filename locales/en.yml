@@ -158,6 +158,12 @@ media:
   audio_unavailable: Audio unavailable
 
 edit:
+  copy: Copy clip
+  paste: Paste clip
+  duplicate: Duplicate clip
+  duplicate_hint: Duplicate clip (Ctrl+D)
+  copied: Clip copied
+  source_removed: The source was removed. Clip clipboard cleared.
   split: Split clip
   move: Move clip
   trim: Trim clip
@@ -206,6 +212,7 @@ export:
   real_in: In point
   real_out: Out point
   real_duration: Duration
+  total_drift: Total added duration
   drift_warning: Cut points snapped to keyframes
   drift_in: in
   drift_out: out

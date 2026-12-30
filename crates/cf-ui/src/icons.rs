@@ -14,6 +14,7 @@ use egui::{Color32, ColorImage, Context, Painter, Rect, TextureHandle, TextureOp
 pub enum Icon {
     Split,
     Merge,
+    Duplicate,
     Razor,
     Scissors,
     Trash,
@@ -41,9 +42,10 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Split,
         Self::Merge,
+        Self::Duplicate,
         Self::Razor,
         Self::Scissors,
         Self::Trash,
@@ -74,6 +76,7 @@ impl Icon {
         match self {
             Self::Split => "split",
             Self::Merge => "merge",
+            Self::Duplicate => "duplicate",
             Self::Razor => "razor",
             Self::Scissors => "scissors",
             Self::Trash => "trash",
@@ -107,6 +110,7 @@ impl Icon {
         match self {
             Self::Split => include_bytes!("../../../assets/icons/ui-png/split-64.png"),
             Self::Merge => include_bytes!("../../../assets/icons/ui-png/merge-64.png"),
+            Self::Duplicate => include_bytes!("../../../assets/icons/ui-png/duplicate-64.png"),
             Self::Razor => include_bytes!("../../../assets/icons/ui-png/razor-64.png"),
             Self::Scissors => include_bytes!("../../../assets/icons/ui-png/scissors-64.png"),
             Self::Trash => include_bytes!("../../../assets/icons/ui-png/trash-64.png"),

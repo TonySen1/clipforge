@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StatusMessage {
     Ready,
+    ClipNotice(&'static str),
     SettingsSaved,
     Importing(String),
     Imported(String),
@@ -53,6 +54,7 @@ enum StatusMessage {
 impl StatusMessage {
     fn text(&self) -> String {
         match self {
+            Self::ClipNotice(key) => tr(key),
             Self::Ready => tr("status.ready"),
             Self::SettingsSaved => tr("settings.saved"),
             Self::Importing(name) => format!("{}: {name}", tr("status.importing")),
@@ -139,6 +141,7 @@ pub struct ClipForgeApp {
     project: cf_core::Project,
     /// Clip last clicked, drawn with a selection highlight.
     selected_clip: Option<cf_core::ClipId>,
+    clip_clipboard: Option<cf_core::Clip>,
     /// Which source the preview worker is currently pointed at.
     preview_source: Option<cf_core::SourceId>,
     /// Horizontal scroll and zoom of the timeline.
@@ -307,6 +310,7 @@ impl ClipForgeApp {
             engine_error: None,
             project: cf_core::Project::empty(),
             selected_clip: None,
+            clip_clipboard: None,
             preview_source: None,
             timeline_view: cf_ui::widgets::timeline_view::TimelineView::default(),
             pending_imports: Vec::new(),
@@ -1475,55 +1479,10 @@ impl ClipForgeApp {
                     return;
                 }
 
-                if real.iter().any(|segment| {
-                    project
-                        .source(segment.source_id)
-                        .is_some_and(|s| s.keyframes.is_pending())
-                }) {
-                    self.export_blocker =
-                        Some(cf_core::media::export::ExportBlocker::KeyframesPending);
-                    return;
+                match cf_core::media::export::plan_lossless_segments(&project, &real, &output) {
+                    Ok(plan) => self.export_plan = Some(plan),
+                    Err(reason) => self.export_blocker = Some(reason),
                 }
-                // Keyframes decide the real cut points; without them a lossless
-                // export cannot be planned at all.
-                if real.iter().any(|segment| {
-                    project
-                        .source(segment.source_id)
-                        .map(|source| source.keyframes.is_degraded())
-                        .unwrap_or(true)
-                }) {
-                    self.export_blocker =
-                        Some(cf_core::media::export::ExportBlocker::KeyframesUnavailable);
-                    return;
-                }
-
-                // Reuse the single-clip planner for the whole range so the
-                // dialog keeps showing real cut points and drift.
-                let Some(first) = real.first() else { return };
-                let Some(source) = project.source(first.source_id) else {
-                    self.export_blocker =
-                        Some(cf_core::media::export::ExportBlocker::MissingSource);
-                    return;
-                };
-
-                let clip = cf_core::Clip {
-                    id: cf_core::ClipId(0),
-                    source_id: first.source_id,
-                    source_in: first.source_in,
-                    source_out: first.source_out,
-                    timeline_start: start,
-                    group: None,
-                    name: source.display_name(),
-                };
-
-                let plan = cf_core::media::export::plan_lossless(
-                    &clip,
-                    source,
-                    &source.keyframes,
-                    &output,
-                );
-                self.export_blocker = plan.blocker.clone();
-                self.export_plan = Some(plan);
             }
         }
     }
@@ -1718,28 +1677,17 @@ impl ClipForgeApp {
                 let Some(plan) = self.export_plan.clone() else {
                     return;
                 };
-                let sources = self.job_sources();
-
                 let project = self.export_project();
-                let Ok((range_start, range_end)) = self.export_range.resolve(&project) else {
-                    return;
-                };
-                let pieces = timeline_pieces(&project, range_start, range_end).unwrap_or_default();
-                let real = only_segments(&pieces);
-
-                if real.len() <= 1 {
-                    // Single segment: the plain stream copy, which keeps the
-                    // source's own container nuances.
-                    let Some(segment) = real.first() else { return };
-                    let Some(source) = project.source(segment.source_id) else {
+                if let [cut] = plan.cuts.as_slice() {
+                    let Some(source) = project.source(cut.requested.source_id) else {
                         return;
                     };
                     ExportJob::LosslessSingle {
                         label: self.export_label(),
                         install,
                         source: source.path().clone(),
-                        whole_mp4: segment.source_in == cf_core::Time::ZERO
-                            && segment.source_out == source.info.duration
+                        whole_mp4: cut.start == cf_core::Time::ZERO
+                            && cut.end >= source.info.duration
                             && cf_core::media::export::container_for(source.path()) == Some("mp4")
                             && cf_core::media::export::container_for(&output) == Some("mp4"),
                         output,
@@ -1747,16 +1695,27 @@ impl ClipForgeApp {
                         has_audio: source.has_audio(),
                     }
                 } else {
-                    let total = real.iter().fold(cf_core::Time::ZERO, |acc, s| {
-                        acc.saturating_add(s.duration())
-                    });
+                    let sources = project
+                        .sources
+                        .iter()
+                        .filter(|source| {
+                            plan.cuts
+                                .iter()
+                                .any(|cut| cut.requested.source_id == source.id)
+                        })
+                        .map(|source| JobSource {
+                            id: source.id,
+                            path: source.path().clone(),
+                            has_audio: source.has_audio(),
+                        })
+                        .collect();
                     ExportJob::LosslessConcat {
                         label: self.export_label(),
                         install,
                         sources,
-                        segments: real,
+                        segments: plan.cuts,
                         output,
-                        total,
+                        total: plan.real_duration,
                     }
                 }
             }
@@ -1795,26 +1754,49 @@ impl ClipForgeApp {
                 resolve_export_chapters(&project.chapters, range_start, range_end, plan.duration)
             }
             ExportMode::Lossless => {
-                let pieces = timeline_pieces(&project, range_start, range_end).unwrap_or_default();
-                let real = only_segments(&pieces);
-                if real.len() <= 1 {
-                    let Some(plan) = &self.export_plan else {
-                        return Vec::new();
-                    };
-                    let actual_start = range_start.saturating_add(plan.start_drift);
-                    let actual_end = actual_start.saturating_add(plan.real_duration);
-                    resolve_export_chapters(
+                let Some(plan) = &self.export_plan else {
+                    return Vec::new();
+                };
+                if plan.cuts.len() == 1 {
+                    let start = range_start.saturating_add(plan.start_drift);
+                    return resolve_export_chapters(
                         &project.chapters,
-                        actual_start,
-                        actual_end,
+                        start,
+                        start.saturating_add(plan.real_duration),
                         plan.real_duration,
-                    )
-                } else {
-                    let total = real.iter().fold(cf_core::Time::ZERO, |acc, s| {
-                        acc.saturating_add(s.duration())
-                    });
-                    resolve_export_chapters(&project.chapters, range_start, range_end, total)
+                    );
                 }
+                // A marker on a seam belongs to the new segment. Interior
+                // markers follow the same source frame after lead-in padding.
+                let mut chapters = resolve_export_chapters(
+                    &project.chapters,
+                    range_start,
+                    range_end,
+                    plan.real_duration,
+                );
+                let mut offset = cf_core::Time::ZERO;
+                let mut markers = chapters.iter_mut().peekable();
+                for cut in &plan.cuts {
+                    let segment = &cut.requested;
+                    while let Some(ch) = markers
+                        .next_if(|ch| range_start.saturating_add(ch.start) < segment.timeline_end)
+                    {
+                        let at = range_start.saturating_add(ch.start);
+                        let mut local = at.saturating_sub(segment.timeline_start);
+                        if local > cf_core::Time::ZERO {
+                            local =
+                                local.saturating_add(segment.source_in.saturating_sub(cut.start));
+                        }
+                        ch.start = offset.saturating_add(local);
+                    }
+                    offset = offset.saturating_add(cut.duration());
+                }
+                let mut end = plan.real_duration;
+                for ch in chapters.iter_mut().rev() {
+                    ch.end = end;
+                    end = ch.start;
+                }
+                chapters
             }
         }
     }
@@ -2041,6 +2023,7 @@ impl ClipForgeApp {
         self.timeline_view = view;
         let (actions, drawn_width) = {
             let mut input = TimelineInput {
+                can_paste: self.clip_clipboard.is_some(),
                 cover: self.cover.as_ref().map(|(_, tex)| tex),
                 cover_busy: self.cover_pending.is_some(),
                 has_cover: self.cover.is_some()
@@ -2168,6 +2151,10 @@ impl ClipForgeApp {
                     self.cover_removed = true;
                 }
                 TimelineAction::Split => self.split_at_playhead(),
+                TimelineAction::CopyClip => self.copy_clip(),
+                TimelineAction::PasteClip => self.paste_clip(),
+                TimelineAction::DuplicateClip => self.duplicate_clip(),
+                TimelineAction::SplitAt(id, at) => self.split_clip_at(id, at),
                 TimelineAction::Merge => self.merge_selected(),
                 TimelineAction::Delete => self.delete_selected(),
                 TimelineAction::Undo => self.undo(),
@@ -2371,6 +2358,10 @@ impl ClipForgeApp {
             return;
         };
 
+        self.split_clip_at(clip_id, at);
+    }
+
+    fn split_clip_at(&mut self, clip_id: cf_core::ClipId, at: cf_core::Time) {
         let rate = self.active_frame_rate();
         let result = self
             .history
@@ -2386,6 +2377,47 @@ impl ClipForgeApp {
                     self.selected_clip = Some(clip_id);
                 }
                 self.after_edit();
+            }
+            Err(err) => self.notify(StatusMessage::EditFailed(err.to_string())),
+        }
+    }
+
+    fn selected_template(&self) -> Option<cf_core::Clip> {
+        Some(self.project.clip(self.selected_clip?)?.clip.clone())
+    }
+
+    fn copy_clip(&mut self) {
+        if let Some(template) = self.selected_template() {
+            self.clip_clipboard = Some(template);
+            self.notify(StatusMessage::ClipNotice("edit.copied"));
+        }
+    }
+
+    fn paste_clip(&mut self) {
+        if let Some(template) = self.clip_clipboard.clone() {
+            self.insert_copy(template, "edit.paste");
+        }
+    }
+
+    fn duplicate_clip(&mut self) {
+        if let Some(template) = self.selected_template() {
+            self.insert_copy(template, "edit.duplicate");
+        }
+    }
+
+    fn insert_copy(&mut self, template: cf_core::Clip, label: &'static str) {
+        let after = self.selected_clip;
+        match self.history.commit(&mut self.project, label, |project| {
+            project.insert_clip_copy(&template, after)
+        }) {
+            Ok(id) => {
+                self.selected_clip = Some(id);
+                self.after_edit();
+                self.notify(StatusMessage::ClipNotice(label));
+            }
+            Err(cf_core::EditError::MissingSource(_)) => {
+                self.clip_clipboard = None;
+                self.notify(StatusMessage::ClipNotice("edit.source_removed"));
             }
             Err(err) => self.notify(StatusMessage::EditFailed(err.to_string())),
         }
@@ -2509,8 +2541,57 @@ impl ClipForgeApp {
         self.refresh_export_plan();
     }
 
+    // Native clipboard shortcuts are disabled so an empty OS clipboard
+    // cannot swallow Ctrl+V. Restore egui's text commands for focused inputs.
+    fn text_clipboard_shortcuts(ctx: &egui::Context) {
+        use egui::{Event, Key};
+        let paste = ctx.input_mut(|input| {
+            let mut paste = false;
+            for event in &mut input.events {
+                let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                let command = modifiers.command_only();
+                let windows = cfg!(windows);
+                if *key == Key::Copy
+                    || (command && *key == Key::C)
+                    || (windows && modifiers.ctrl && *key == Key::Insert)
+                {
+                    *event = Event::Copy;
+                } else if *key == Key::Cut
+                    || (command && *key == Key::X)
+                    || (windows && modifiers.shift && *key == Key::Delete)
+                {
+                    *event = Event::Cut;
+                } else if *key == Key::Paste
+                    || (command && *key == Key::V)
+                    || (windows && modifiers.shift && *key == Key::Insert)
+                {
+                    paste = true;
+                }
+            }
+            paste
+        });
+        if paste {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            ctx.request_repaint();
+        }
+    }
+
     /// Keyboard shortcuts. Ignored while a modal is open or a drag is running.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Event, Key, Modifiers};
+
+        if ctx.egui_wants_keyboard_input() {
+            Self::text_clipboard_shortcuts(ctx);
+            return;
+        }
         if self.settings_open
             || self.about_open
             || self.drag.is_some()
@@ -2518,12 +2599,38 @@ impl ClipForgeApp {
         {
             return;
         }
-        // Let text fields swallow keys first.
-        if ctx.egui_wants_keyboard_input() {
-            return;
+        if !self.export_open && !self.scrubbing && ctx.dragged_id().is_none() {
+            // Preserve ordering and repeated presses within a single frame.
+            let mut keys = Vec::new();
+            ctx.input_mut(|i| {
+                i.events.retain(|event| {
+                    let Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    else {
+                        return true;
+                    };
+                    if matches!(key, Key::C | Key::V | Key::D)
+                        && (modifiers.command_only() || *modifiers == Modifiers::CTRL)
+                    {
+                        keys.push(*key);
+                        return false;
+                    }
+                    true
+                })
+            });
+            for key in keys {
+                match key {
+                    Key::C => self.copy_clip(),
+                    Key::V => self.paste_clip(),
+                    Key::D => self.duplicate_clip(),
+                    _ => unreachable!(),
+                }
+            }
         }
-
-        use egui::{Key, Modifiers};
 
         if !self.export_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backslash)) {
             self.fit_timeline = true;
@@ -3870,6 +3977,127 @@ mod project_tests {
         app.stop_playback();
         assert!(!app.scrubbing);
         assert!(!app.resume_after_scrub);
+    }
+
+    #[test]
+    fn lossless_chapters_follow_snapped_seams_and_interior_frames() {
+        use cf_core::Time;
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        add_video(&mut app, "input.mp4");
+        app.project.sources[0].keyframes = Arc::new(cf_core::KeyframeIndex::new(vec![
+            Time::ZERO,
+            Time::from_secs(2.),
+        ]));
+        let clip = &mut app.project.video_track_mut().unwrap().clips[0];
+        clip.source_in = Time::from_secs(0.5);
+        clip.source_out = Time::from_secs(1.5);
+        app.export_mode = ExportMode::Lossless;
+        app.duplicate_clip();
+        for at in [0., 0.75, 1., 1.25] {
+            app.project.add_chapter(Time::from_secs(at), at.to_string());
+        }
+        app.refresh_export_plan();
+        let chapters = app.resolved_export_chapters();
+        assert_eq!(
+            chapters.iter().map(|c| c.start).collect::<Vec<_>>(),
+            [0., 1.25, 2., 2.75].map(Time::from_secs)
+        );
+        assert_eq!(chapters.last().unwrap().end, Time::from_secs(4.));
+        assert!(chapters.windows(2).all(|w| w[0].end == w[1].start));
+    }
+
+    #[test]
+    fn clip_shortcuts_chain_without_replacing_the_copied_source() {
+        use egui::Key;
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        let source = add_video(&mut app, "one.mp4");
+        let keys = |app: &mut ClipForgeApp, keys: &[Key]| {
+            ctx.begin_pass(egui::RawInput {
+                events: keys
+                    .iter()
+                    .map(|&key| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            app.handle_shortcuts(&ctx);
+            ctx.end_pass().textures_delta.clear();
+        };
+        keys(&mut app, &[Key::C]);
+        assert!(app.project.chapters.is_empty());
+        let other = add_video(&mut app, "two.mp4");
+        app.export_mode = ExportMode::Lossless;
+        keys(&mut app, &[Key::D, Key::D, Key::V, Key::V]);
+        let track = app.project.video_track().unwrap();
+        assert_eq!(
+            track
+                .clips
+                .iter()
+                .map(|clip| clip.source_id)
+                .collect::<Vec<_>>(),
+            [source, other, other, other, source, source]
+        );
+        assert_eq!(app.selected_clip, track.clips.last().map(|clip| clip.id));
+        assert_eq!(app.history.len(), 4);
+        assert!(app.export_plan.is_some());
+        assert!(app.export_blocker.is_none());
+        app.export_open = true;
+        keys(&mut app, &[Key::D, Key::V]);
+        app.export_open = false;
+        app.scrubbing = true;
+        keys(&mut app, &[Key::D, Key::V]);
+        app.scrubbing = false;
+        assert_eq!(app.history.len(), 4);
+        app.remove_source(&ctx, source);
+        let steps = app.history.len();
+        keys(&mut app, &[Key::V]);
+        assert_eq!(app.history.len(), steps);
+        assert!(app.clip_clipboard.is_none());
+        assert!(matches!(
+            app.status,
+            StatusMessage::ClipNotice("edit.source_removed")
+        ));
+    }
+
+    #[test]
+    fn focused_input_keeps_clipboard_commands_for_text() {
+        use egui::{Event, Key};
+        let ctx = Context::default();
+        let mut app = ClipForgeApp::with_context(&ctx, Preferences::default());
+        add_video(&mut app, "one.mp4");
+        ctx.begin_pass(egui::RawInput {
+            events: [Key::C, Key::V, Key::D, Key::X]
+                .map(|key| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+                })
+                .to_vec(),
+            ..Default::default()
+        });
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("text")));
+        app.handle_shortcuts(&ctx);
+        ctx.input(|i| {
+            assert!(i.events.contains(&Event::Copy));
+            assert!(i.events.contains(&Event::Cut));
+        });
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        assert!(output.viewport_output.values().any(|v| v
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::RequestPaste))));
+        assert!(app.clip_clipboard.is_none());
+        assert_eq!(app.project.clips().count(), 1);
     }
 
     #[test]

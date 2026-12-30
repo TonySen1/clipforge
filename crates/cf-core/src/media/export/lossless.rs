@@ -9,7 +9,7 @@
 //! Single-clip stream copy. Multi-segment concatenation lives in
 //! `cf-app/src/export.rs`, which drives this module once per segment.
 
-use super::ExportBlocker;
+use super::{ExportBlocker, Segment};
 use crate::domain::{Clip, MediaSource, Project};
 use crate::error::CoreError;
 use crate::media::ffmpeg::{hidden_command, FfmpegInstall};
@@ -30,9 +30,42 @@ pub struct LosslessRequest {
     pub source_path: PathBuf,
 }
 
+/// One requested timeline interval and its outward-snapped source window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LosslessCut {
+    pub requested: Segment,
+    pub start: Time,
+    pub end: Time,
+    pub video_cutoff: Option<Time>,
+}
+
+impl LosslessCut {
+    pub fn duration(&self) -> Time {
+        self.end.saturating_sub(self.start)
+    }
+
+    // Stop audio at the presentation boundary. Filter video packets separately:
+    // -t alone compares DTS and can admit the next GOP before its first PTS.
+    pub fn limit_command(&self, cmd: &mut Command) {
+        if let Some(dts) = self.video_cutoff {
+            let duration = self.duration().as_secs_f64();
+            cmd.arg("-t").arg(format!("{duration:.6}"));
+            // Prefer actual presentation timestamps (including variable frame rate).
+            // The noise BSF only drops packets here, leaving retained bytes intact.
+            // Both keyframe timestamps were rounded to microseconds.
+            cmd.arg("-bsf:v").arg(format!(
+                "noise=drop='if(isnan(pts),gte(dts*tb,{:.6}),gte(pts*tb,{:.6}))'",
+                dts.as_secs_f64(),
+                duration - 0.000002
+            ));
+        }
+    }
+}
+
 /// The result of checking a request before running FFmpeg.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LosslessPlan {
+    pub cuts: Vec<LosslessCut>,
     /// Cut points after snapping to keyframes.
     pub real_start: Time,
     pub real_end: Time,
@@ -62,30 +95,78 @@ pub fn plan_lossless(
     keyframes: &KeyframeIndex,
     output: &Path,
 ) -> LosslessPlan {
-    let requested_start = clip.source_in;
-    let requested_end = clip.source_out;
+    let segment = Segment {
+        source_id: clip.source_id,
+        source_in: clip.source_in,
+        source_out: clip.source_out,
+        timeline_start: clip.timeline_start,
+        timeline_end: clip.timeline_end(),
+    };
+    plan_cut(segment, source, keyframes, output)
+}
+
+/// Aggregate drift on each side, retaining the exact per-cut boundaries.
+pub fn plan_lossless_segments(
+    project: &Project,
+    segments: &[Segment],
+    output: &Path,
+) -> Result<LosslessPlan, ExportBlocker> {
+    let mut aggregate: Option<LosslessPlan> = None;
+    for segment in segments {
+        let source = project
+            .source(segment.source_id)
+            .ok_or(ExportBlocker::MissingSource)?;
+        let next = plan_cut(segment.clone(), source, &source.keyframes, output);
+        if let Some(reason) = next.blocker {
+            return Err(reason);
+        }
+        if let Some(plan) = &mut aggregate {
+            plan.real_end = next.real_end;
+            plan.real_duration = plan.real_duration.saturating_add(next.real_duration);
+            plan.start_drift = plan.start_drift.saturating_add(next.start_drift);
+            plan.end_drift = plan.end_drift.saturating_add(next.end_drift);
+            plan.cuts.extend(next.cuts);
+        } else {
+            aggregate = Some(next);
+        }
+    }
+    aggregate.ok_or(ExportBlocker::EmptyRange)
+}
+
+fn plan_cut(
+    segment: Segment,
+    source: &MediaSource,
+    keyframes: &KeyframeIndex,
+    output: &Path,
+) -> LosslessPlan {
+    let requested_start = segment.source_in;
+    let requested_end = segment.source_out;
 
     let (real_start, real_end) = if keyframes.is_degraded() || keyframes.is_empty() {
         (requested_start, requested_end)
-    } else if keyframes.at_or_after(requested_end).is_none()
-        && requested_end <= source.info.duration
-    {
+    } else {
         // EOF is a safe boundary. Snapping backwards here loses the final GOP.
         (
             keyframes
                 .before_or_at(requested_start)
                 .unwrap_or(Time::ZERO),
-            source.info.duration,
+            keyframes
+                .at_or_after(requested_end)
+                .unwrap_or(source.info.duration)
+                .min(source.info.duration),
         )
-    } else if let Some((start, end)) = keyframes.snap_range(requested_start, requested_end) {
-        (start, end)
-    } else {
-        (requested_start, requested_end)
     };
 
     let real_duration = real_end.saturating_sub(real_start);
 
-    let blocker = if keyframes.is_degraded() || keyframes.is_empty() {
+    let blocker = if requested_start >= requested_end
+        || requested_start >= source.info.duration
+        || requested_start < Time::ZERO
+    {
+        Some(ExportBlocker::EmptyRange)
+    } else if keyframes.is_pending() {
+        Some(ExportBlocker::KeyframesPending)
+    } else if keyframes.is_degraded() || keyframes.is_empty() {
         Some(ExportBlocker::KeyframesUnavailable)
     } else if real_duration <= Time::ZERO {
         Some(ExportBlocker::EmptyRange)
@@ -95,7 +176,21 @@ pub fn plan_lossless(
         None
     };
 
+    let video = &source.info.video;
+    let video_cutoff = (real_end < source.info.duration).then(|| {
+        // Half a frame of margin absorbs rounding at the next keyframe DTS.
+        Time::from_secs(
+            real_duration.as_secs_f64()
+                - (f64::from(video.has_b_frames) + 0.5) / video.frame_rate.fps(),
+        )
+    });
     LosslessPlan {
+        cuts: vec![LosslessCut {
+            requested: segment,
+            start: real_start,
+            end: real_end,
+            video_cutoff,
+        }],
         real_start,
         real_end,
         start_drift: real_start.saturating_sub(requested_start),
@@ -188,9 +283,8 @@ pub fn build_lossless_command_with_chapters(
         cmd.args(["-f", "ffmetadata", "-i"]).arg(meta);
     }
 
-    cmd.arg("-t")
-        .arg(format!("{:.6}", plan.real_duration.as_secs_f64()))
-        .args(["-map", "0:v:0"]);
+    plan.cuts[0].limit_command(&mut cmd);
+    cmd.args(["-map", "0:v:0"]);
 
     if has_audio {
         // `?` makes a missing audio track non-fatal.
@@ -206,11 +300,6 @@ pub fn build_lossless_command_with_chapters(
     cmd.args([
         "-c",
         "copy",
-        // Copied timestamps can start negative; zero them so players do not
-        // show a leading gap.
-        "-avoid_negative_ts",
-        "make_zero",
-        // Keep the mov/mp4 edit list from confusing duration reporting.
         "-movflags",
         "+faststart",
         "-progress",
@@ -327,6 +416,69 @@ mod tests {
     }
 
     #[test]
+    fn segments_snap_independently_and_reject_bad_later_cuts() {
+        let mut project = Project::empty();
+        project.add_source(source(10.));
+        let path = Path::new("out.mp4");
+        let piece = |start, end| Segment {
+            source_id: SourceId(1),
+            source_in: Time::from_secs(start),
+            source_out: Time::from_secs(end),
+            timeline_start: Time::ZERO,
+            timeline_end: Time::from_secs(end - start),
+        };
+        let mut pieces = [piece(0.5, 1.5), piece(2.25, 5.)];
+        let plan = plan_lossless_segments(&project, &pieces, path).unwrap();
+        assert_eq!(plan.cuts[0].end, Time::from_secs(2.));
+        assert_eq!(plan.cuts[1].start, Time::from_secs(2.));
+        assert_eq!(plan.real_duration, Time::from_secs(6.));
+        assert_eq!(plan.start_drift, Time::from_secs(-0.75));
+        assert_eq!(plan.end_drift, Time::from_secs(1.5));
+        for bad in [piece(3., 3.), piece(10., 11.)] {
+            pieces[1] = bad;
+            assert_eq!(
+                plan_lossless_segments(&project, &pieces, path),
+                Err(ExportBlocker::EmptyRange)
+            );
+        }
+        let mut other = source(10.);
+        other.id = SourceId(2);
+        std::sync::Arc::make_mut(&mut other.info).path = "other.mp4".into();
+        project.add_source(other);
+        pieces[1] = piece(1., 2.);
+        pieces[1].source_id = SourceId(2);
+        assert_eq!(
+            plan_lossless_segments(&project, &pieces, Path::new("other.mp4")),
+            Err(ExportBlocker::OutputIsInput)
+        );
+        project.sources[1].keyframes = std::sync::Arc::new(KeyframeIndex::degraded());
+        assert_eq!(
+            plan_lossless_segments(&project, &pieces, path),
+            Err(ExportBlocker::KeyframesUnavailable)
+        );
+    }
+
+    #[test]
+    fn cutoff_is_between_last_packet_and_next_keyframe_dts_unless_eof() {
+        let mut s = source(10.);
+        let path = Path::new("out.mp4");
+        for depth in [0, 2] {
+            let video = &mut std::sync::Arc::make_mut(&mut s.info).video;
+            video.has_b_frames = depth;
+            video.frame_rate = crate::FrameRate::new(25, 1).unwrap();
+            let plan = plan_lossless(&clip(2.1, 3.9), &s, &s.keyframes, path);
+            let next = Time::from_secs(2. - f64::from(depth) * 0.04);
+            let limit = plan.cuts[0].video_cutoff.unwrap();
+            assert!(limit < next && limit > next.saturating_sub(Time::from_secs(0.04)));
+        }
+        let plan = plan_lossless(&clip(6., 9.), &s, &s.keyframes, path);
+        assert!(plan.cuts[0].video_cutoff.is_none());
+        let cmd =
+            build_lossless_command(&install(), s.path(), Path::new("temp"), &plan, true, path);
+        assert!(!args_of(&cmd).iter().any(|a| a == "-t"));
+    }
+
+    #[test]
     fn snaps_outward_to_keyframes() {
         let source = source(10.0);
         let clip = clip(2.5, 4.5);
@@ -430,7 +582,7 @@ mod tests {
         );
         assert!(joined.contains("-map 0:v:0"));
         assert!(joined.contains("-map 0:a:0?"));
-        assert!(joined.contains("-avoid_negative_ts make_zero"));
+        assert!(!joined.contains("-avoid_negative_ts"));
         assert!(joined.contains("-progress pipe:1"));
         assert!(joined.contains("-nostats"));
         assert!(

@@ -24,7 +24,8 @@ pub use chapters::{
 pub use compat::{check_compat, CompatIssue, CompatReport};
 pub use lossless::{
     build_lossless_command, build_lossless_command_with_chapters, container_for, finalize_output,
-    plan_lossless, resolve, same_file, validate_output, LosslessPlan, LosslessRequest,
+    plan_lossless, plan_lossless_segments, resolve, same_file, validate_output, LosslessCut,
+    LosslessPlan, LosslessRequest,
 };
 pub use precise::{
     analyze_smart_cut, build_filter_graph_with, build_precise_command, build_precise_command_for,

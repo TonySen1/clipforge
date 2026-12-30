@@ -69,6 +69,10 @@ pub enum TimelineAction {
     DragFinished,
     /// The drag was cancelled (Escape).
     DragCancelled,
+    CopyClip,
+    PasteClip,
+    DuplicateClip,
+    SplitAt(cf_core::ClipId, Time),
     /// Split the selected clip at the playhead.
     Split,
     /// Delete the selected clip.
@@ -120,6 +124,7 @@ pub struct TimelineInput<'a> {
     pub view: &'a TimelineView,
     pub project: &'a cf_core::Project,
     pub playhead: Time,
+    pub can_paste: bool,
     pub selected: Option<cf_core::ClipId>,
     pub content_end: Time,
     pub preview_quality: cf_core::PreviewQuality,
@@ -372,7 +377,7 @@ fn header(
 
             crate::widgets::controls::toolbar_divider(ui, p, 20.0);
 
-            // Clip edit tools (Split / Merge / Delete)
+            // Clip edit tools (Split / Merge / Duplicate / Delete)
             if edit_button(
                 ui,
                 p,
@@ -398,6 +403,19 @@ fn header(
             .clicked()
             {
                 actions.push(TimelineAction::Merge);
+            }
+            if edit_button(
+                ui,
+                p,
+                input.icons,
+                crate::icons::Icon::Duplicate,
+                &crate::i18n::tr("edit.duplicate_hint"),
+                input.edit.has_selection,
+                false,
+            )
+            .clicked()
+            {
+                actions.push(TimelineAction::DuplicateClip);
             }
             if edit_button(
                 ui,
@@ -1790,7 +1808,7 @@ fn handle_timeline_context_menu(
     input: &TimelineInput<'_>,
     actions: &mut Vec<TimelineAction>,
 ) {
-    if input.project.sources.is_empty() {
+    if input.project.sources.is_empty() && !input.can_paste {
         return;
     }
 
@@ -1804,13 +1822,29 @@ fn handle_timeline_context_menu(
                 let playhead_x = view.time_to_x(input.playhead);
                 let near_playhead = (x - playhead_x).abs() <= 14.0;
                 let at = view.x_to_time(x).clamp(Time::ZERO, input.content_end);
-                (at, near_playhead)
+                let clip = input
+                    .project
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, track)| {
+                        let (_, body) =
+                            track_row(response.rect, ruler, index, input.project.tracks.len());
+                        if !body.contains(pos) || track.kind != cf_core::TrackKind::Video {
+                            return None;
+                        }
+                        track.clip_at(at).map(|clip| clip.id)
+                    });
+                if let Some(id) = clip {
+                    actions.push(TimelineAction::Select(Some(id)));
+                }
+                (at, near_playhead, clip)
             });
         ui.data_mut(|d| {
             if let Some(val) = clicked {
                 d.insert_temp(click_time_id, val);
             } else {
-                d.remove::<(Time, bool)>(click_time_id);
+                d.remove::<(Time, bool, Option<cf_core::ClipId>)>(click_time_id);
             }
         });
     }
@@ -1823,8 +1857,36 @@ fn handle_timeline_context_menu(
 
     egui::Popup::context_menu(response).show(|ui| {
         ui.set_min_width(180.0);
-        let clicked = ui.data(|d| d.get_temp::<(Time, bool)>(click_time_id));
-        if let Some((at, false)) = clicked {
+        let clicked =
+            ui.data(|d| d.get_temp::<(Time, bool, Option<cf_core::ClipId>)>(click_time_id));
+        let target = clicked.and_then(|(at, _, clip)| clip.map(|id| (id, at)));
+        if let Some((id, at)) = target {
+            for (key, action, enabled) in [
+                ("edit.copy", TimelineAction::CopyClip, true),
+                ("edit.paste", TimelineAction::PasteClip, input.can_paste),
+                ("edit.duplicate", TimelineAction::DuplicateClip, true),
+                ("edit.split", TimelineAction::SplitAt(id, at), true),
+                ("edit.delete", TimelineAction::Delete, true),
+            ] {
+                if ui
+                    .add_enabled(enabled, egui::Button::new(tr(key)))
+                    .clicked()
+                {
+                    // Playback may have moved the selection while the menu was open.
+                    actions.push(TimelineAction::Select(Some(id)));
+                    actions.push(action);
+                    ui.close();
+                }
+            }
+            ui.separator();
+        } else if input.can_paste {
+            if ui.button(tr("edit.paste")).clicked() {
+                actions.push(TimelineAction::PasteClip);
+                ui.close();
+            }
+            ui.separator();
+        }
+        if let Some((at, false, _)) = clicked {
             let ts = format_chapter_timestamp(at, include_hours);
             let label = tr("chapter.add_here").replace("{}", &ts);
             if ui.button(label).clicked() {

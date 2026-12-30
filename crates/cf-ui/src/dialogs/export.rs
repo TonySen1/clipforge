@@ -478,6 +478,23 @@ fn plan_body(ui: &mut Ui, p: &Palette, plan: &LosslessPlan) {
             format_drift(plan.end_drift),
         )
     });
+    if plan.cuts.len() > 1 {
+        summary_card(
+            ui,
+            p,
+            &tr("export.cut_points"),
+            &[
+                ("export.segments", plan.cuts.len().to_string()),
+                ("export.real_duration", plan.real_duration.to_string()),
+                (
+                    "export.total_drift",
+                    format_drift(plan.end_drift.saturating_sub(plan.start_drift)),
+                ),
+            ],
+            drifted.then_some((drift_headline.as_str(), drift_detail)),
+        );
+        return;
+    }
     summary_card(
         ui,
         p,

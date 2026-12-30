@@ -158,6 +158,12 @@ media:
   audio_unavailable: 音频不可用
 
 edit:
+  copy: 复制片段
+  paste: 粘贴片段
+  duplicate: 创建副本
+  duplicate_hint: 创建副本（Ctrl+D）
+  copied: 已复制片段
+  source_removed: 源素材已移除，已清空片段剪贴板。
   split: 分割片段
   move: 移动片段
   trim: 裁剪片段
@@ -206,6 +212,7 @@ export:
   real_in: 入点
   real_out: 出点
   real_duration: 时长
+  total_drift: 吸附增加时长
   drift_warning: 剪切点已吸附到关键帧
   drift_in: 入点
   drift_out: 出点
