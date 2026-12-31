@@ -18,6 +18,9 @@ use std::collections::BTreeSet;
 const RULER_HEIGHT: f32 = 26.0;
 const TRACK_GAP: f32 = 6.0;
 const CLIP_RADIUS: u8 = 5;
+/// Horizontal text inset reserved on every clip so selecting a clip and
+/// revealing its trim handles never shifts or re-truncates the label.
+const CLIP_TEXT_INSET: f32 = 12.0;
 
 /// Which part of a clip a drag grabbed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1398,21 +1401,24 @@ fn draw_clip(
         }
     }
 
-    // Label, only when there is room for it.
+    // Label, only when there is room for it. Always reserve `CLIP_TEXT_INSET`
+    // on both edges so selecting a clip (and revealing its trim handles) never
+    // shifts the text position or changes its truncation width.
     if clip_rect.width() > 42.0 {
-        let text_left = clip_rect.left() + if selected { 12.0 } else { 8.0 };
-        let dur_label = format_clip_duration(timeline_end.saturating_sub(timeline_start));
+        let text = painter.with_clip_rect(clip_rect.shrink(3.0));
+        let text_left = clip_rect.left() + CLIP_TEXT_INSET;
         let show_dur = clip_rect.width() > 150.0;
-        let right_reserve = if show_dur {
-            58.0
-        } else if selected {
-            14.0
-        } else {
-            8.0
+        let dur_color = p.on_clip.gamma_multiply(0.6);
+        let dur_galley = show_dur.then(|| {
+            let dur_label = format_clip_duration(timeline_end.saturating_sub(timeline_start));
+            text.layout_no_wrap(dur_label, FontId::monospace(10.0), dur_color)
+        });
+        let right_reserve = match &dur_galley {
+            Some(galley) => CLIP_TEXT_INSET + galley.size().x + 8.0,
+            None => CLIP_TEXT_INSET,
         };
         let name_budget = (clip_rect.right() - text_left - right_reserve).max(16.0);
 
-        let text = painter.with_clip_rect(clip_rect.shrink(3.0));
         let mut job = egui::text::LayoutJob::single_section(
             entry.clip.name.clone(),
             egui::TextFormat {
@@ -1436,14 +1442,15 @@ fn draw_clip(
             egui::Color32::WHITE,
         );
 
-        if show_dur {
-            let dur_right = clip_rect.right() - if selected { 12.0 } else { 8.0 };
-            text.text(
-                pos2(dur_right, clip_rect.center().y + 1.0),
-                Align2::RIGHT_CENTER,
-                dur_label,
-                FontId::monospace(10.0),
-                p.on_clip.gamma_multiply(0.6),
+        if let Some(dur_galley) = dur_galley {
+            let dur_right = clip_rect.right() - CLIP_TEXT_INSET;
+            text.galley(
+                pos2(
+                    dur_right - dur_galley.size().x,
+                    clip_rect.center().y - dur_galley.size().y * 0.5 + 1.0,
+                ),
+                dur_galley,
+                dur_color,
             );
         }
     }
@@ -2318,5 +2325,86 @@ mod tests {
     #[test]
     fn ellipsize_hides_text_when_there_is_no_room() {
         assert_eq!(ellipsize("anything", 2), "");
+    }
+
+    #[test]
+    fn clip_text_position_and_size_do_not_change_when_selected() {
+        use cf_core::domain::{Clip, SourceId, Track, TrackId};
+
+        fn collect_texts(
+            selected: bool,
+            clip_duration_secs: f64,
+            name: &str,
+        ) -> Vec<(String, egui::Pos2, egui::Vec2)> {
+            let ctx = egui::Context::default();
+            let palette = crate::theme::apply(&ctx, cf_core::ThemeMode::Dark);
+            let mut track = Track::new(TrackId(1), TrackKind::Video, 1);
+            let clip = Clip {
+                id: ClipId(1),
+                source_id: SourceId(1),
+                source_in: Time::ZERO,
+                source_out: Time::from_secs(clip_duration_secs),
+                timeline_start: Time::ZERO,
+                group: None,
+                name: name.to_owned(),
+            };
+            track.insert(clip);
+            let view = TimelineView::new(20.0, 400.0);
+            let body = Rect::from_min_size(pos2(64.0, 30.0), vec2(400.0, 44.0));
+
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 200.0))),
+                ..Default::default()
+            });
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            draw_clip(
+                &painter,
+                &palette,
+                body,
+                &view,
+                ClipRef {
+                    track: &track,
+                    clip: &track.clips[0],
+                },
+                selected,
+                TrackKind::Video,
+                None,
+                None,
+            );
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2, egui::Vec2)>) {
+                match shape {
+                    egui::Shape::Text(text) => {
+                        out.push((text.galley.text().to_owned(), text.pos, text.galley.size()));
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for s in shapes {
+                            walk(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut texts);
+            }
+            texts
+        }
+
+        // Wide clip (220 px): displays both filename and duration.
+        let wide_unselected = collect_texts(false, 11.0, "summer_aerial_long_clip_name.mp4");
+        let wide_selected = collect_texts(true, 11.0, "summer_aerial_long_clip_name.mp4");
+        assert_eq!(wide_unselected.len(), 2);
+        assert_eq!(wide_unselected, wide_selected);
+
+        // Medium clip (100 px): displays truncated filename only.
+        let narrow_unselected = collect_texts(false, 5.0, "summer_aerial_long_clip_name.mp4");
+        let narrow_selected = collect_texts(true, 5.0, "summer_aerial_long_clip_name.mp4");
+        assert_eq!(narrow_unselected.len(), 1);
+        assert_eq!(narrow_unselected, narrow_selected);
     }
 }

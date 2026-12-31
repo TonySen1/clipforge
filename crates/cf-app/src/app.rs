@@ -236,6 +236,7 @@ pub struct ClipForgeApp {
 
     // --- P5: export -----------------------------------------------------
     export_open: bool,
+    confirm_export_exit: bool,
     export_output: Option<PathBuf>,
     /// Mirror of `export_output` as text, so the dialog can edit it freely.
     export_output_text: String,
@@ -363,6 +364,7 @@ impl ClipForgeApp {
             playback_frame_shown: false,
 
             export_open: false,
+            confirm_export_exit: false,
             export_output: None,
             export_output_text: String::new(),
             export_plan: None,
@@ -396,7 +398,12 @@ impl ClipForgeApp {
             widgets::controls::toolbar_divider(ui, &p, 22.0);
             ui.add_space(2.0);
 
-            let can_export = self.duration() > cf_core::Time::ZERO && self.export_running.is_none();
+            let can_export = self.export_running.is_some() || self.duration() > cf_core::Time::ZERO;
+            let export_label = if self.export_running.is_some() {
+                self.export_progress.label()
+            } else {
+                tr("toolbar.export")
+            };
             let import_is_primary = !can_export;
 
             if widgets::controls::action_button(
@@ -419,7 +426,7 @@ impl ClipForgeApp {
                 &p,
                 &self.icons,
                 cf_ui::icons::Icon::Export,
-                &tr("toolbar.export"),
+                &export_label,
                 &format!(
                     "{} ({})",
                     tr("toolbar.export"),
@@ -437,7 +444,11 @@ impl ClipForgeApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 #[cfg(windows)]
-                crate::title_bar::buttons(ui, &p);
+                crate::title_bar::buttons(
+                    ui,
+                    &p,
+                    self.export_running.is_some() && self.export_open && !self.confirm_export_exit,
+                );
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if widgets::controls::icon_button(
                     ui,
@@ -518,6 +529,15 @@ impl ClipForgeApp {
         }
 
         ui.horizontal_centered(|ui| {
+            if self.export_running.is_some() {
+                let progress = egui::RichText::new(self.export_progress.status())
+                    .size(11.5)
+                    .color(p.accent);
+                if ui.link(progress).clicked() {
+                    self.open_export();
+                }
+                ui.separator();
+            }
             let dot = if self.status.is_error() {
                 p.error
             } else if self.status_until.is_some() {
@@ -832,6 +852,7 @@ impl ClipForgeApp {
             || self.shortcuts_open
             || self.about_open
             || self.export_open
+            || self.confirm_export_exit
             || self.drag.is_some()
             || self.chapter_drag.is_some()
             || egui::Popup::is_any_open(ui.ctx())
@@ -1569,6 +1590,10 @@ impl ClipForgeApp {
     /// Opens the export dialog for the whole timeline. Nothing on the timeline
     /// needs to be selected first; a selection only narrows the range later.
     fn open_export(&mut self) {
+        if self.export_running.is_some() {
+            self.export_open = true;
+            return;
+        }
         if self.project.duration() <= cf_core::Time::ZERO {
             self.notify(StatusMessage::EditFailed(
                 tr("export.blocker.nothing").to_string(),
@@ -1915,6 +1940,40 @@ impl ClipForgeApp {
                 .map(|entry| entry.clip.name.clone())
                 .unwrap_or_else(|| "timeline".to_owned()),
             _ => "timeline".to_owned(),
+        }
+    }
+
+    // eframe calls logic even when a minimized window skips the UI pass.
+    fn export_logic(&mut self, ctx: &egui::Context) {
+        if self.export_running.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            self.confirm_export_exit = true;
+            ctx.request_repaint();
+        }
+        self.poll_export();
+        if self.export_running.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else {
+            self.confirm_export_exit = false;
+        }
+    }
+
+    fn resolve_export_exit(&mut self, ctx: &egui::Context, action: export::ExitAction) {
+        match action {
+            export::ExitAction::Pending => return,
+            export::ExitAction::Continue => {}
+            export::ExitAction::Abort => {
+                self.shutdown_export();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        self.confirm_export_exit = false;
+    }
+
+    fn shutdown_export(&mut self) {
+        if let Some(mut worker) = self.export_running.take() {
+            worker.shutdown();
         }
     }
 
@@ -2756,7 +2815,7 @@ impl ClipForgeApp {
     /// Keyboard shortcuts. Ignored while a modal is open or a drag is running.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         use cf_core::shortcuts::{ShortcutAction::*, ShortcutKey};
-        if self.shortcuts_open && shortcuts::recording(ctx) {
+        if self.confirm_export_exit || (self.shortcuts_open && shortcuts::recording(ctx)) {
             return;
         }
         if ctx.egui_wants_keyboard_input() {
@@ -2826,9 +2885,7 @@ impl ClipForgeApp {
                 Some(Undo) => self.undo(),
                 Some(Redo) => self.redo(),
                 Some(Export) => {
-                    if self.export_running.is_none() {
-                        self.open_export();
-                    }
+                    self.open_export();
                     break;
                 }
                 None => self.step_playhead(
@@ -3607,7 +3664,12 @@ impl ClipForgeApp {
 }
 
 impl eframe::App for ClipForgeApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.export_logic(ctx);
+    }
+
     fn on_exit(&mut self) {
+        self.shutdown_export();
         self.flush_audio_prefs();
         self.preview.send(PreviewRequest::Shutdown);
         self.importer.shutdown();
@@ -3634,7 +3696,6 @@ impl eframe::App for ClipForgeApp {
         }
         self.poll_preview(&ctx);
         self.poll_audio(&ctx);
-        self.poll_export();
         self.poll_update(&ctx);
         self.handle_shortcuts(&ctx);
         self.sync_min_inner_size(&ctx);
@@ -3739,8 +3800,13 @@ impl eframe::App for ClipForgeApp {
                 .show(ui, |ui| self.preview_panel(ui));
         }
 
-        self.dialogs(&ctx);
-        self.export_dialog(&ctx);
+        if self.confirm_export_exit {
+            let action = export::confirm_exit(&ctx, &self.palette);
+            self.resolve_export_exit(&ctx, action);
+        } else {
+            self.dialogs(&ctx);
+            self.export_dialog(&ctx);
+        }
         self.draw_drop_overlay(&ctx);
     }
 }
@@ -3989,6 +4055,20 @@ mod project_tests {
                         ui.allocate_ui(vec2(ui.available_width(), Metrics::TOOLBAR_HEIGHT), |ui| {
                             self.app.toolbar(&self.ctx, ui);
                         });
+                        if self.app.export_running.is_some() {
+                            ui.allocate_ui(
+                                vec2(ui.available_width(), Metrics::STATUS_HEIGHT),
+                                |ui| {
+                                    self.app.status_bar(ui);
+                                },
+                            );
+                            if self.app.confirm_export_exit {
+                                let action = export::confirm_exit(&self.ctx, &self.app.palette);
+                                self.app.resolve_export_exit(&self.ctx, action);
+                            } else {
+                                self.app.export_dialog(&self.ctx);
+                            }
+                        }
                         let id = ui.scope_id();
                         self.app.timeline_panel(ui);
                         if self.app.settings_open || self.app.shortcuts_open {
@@ -4154,6 +4234,88 @@ mod project_tests {
                 self.frame(vec![Event::PointerMoved(self.at(0.)), Event::Zoom(factor)]);
                 self.frame(vec![]);
             }
+        }
+
+        #[test]
+        fn hidden_export_reopens_without_resetting_the_job() {
+            let mut h = Harness::new(1);
+            let (worker, _tx) = ExportWorker::test_channel();
+            h.app.export_running = Some(worker);
+            h.app.export_output = Some("existing.mp4".into());
+            h.app.export_output_text = "existing.mp4".into();
+            h.app.export_error = Some("retained".into());
+            h.app.export_progress.percent = 42.;
+            h.click_toolbar_icon(cf_ui::icons::Icon::Export);
+            assert!(h.app.export_open);
+            h.click_dialog_text(&tr("export.hide"));
+            assert!(!h.app.export_open);
+            h.click_dialog_text(&h.app.export_progress.status());
+            assert!(h.app.export_open);
+            h.frame(vec![]);
+            h.frame(vec![]);
+            h.click_dialog_text(&tr("export.hide"));
+            assert!(!h.app.export_open);
+            h.key(Key::E, Modifiers::COMMAND);
+            assert!(h.app.export_open);
+            assert!(h.app.export_running.is_some());
+            assert_eq!(
+                h.app.export_output.as_deref(),
+                Some(std::path::Path::new("existing.mp4"))
+            );
+            assert_eq!(h.app.export_output_text, "existing.mp4");
+            assert_eq!(h.app.export_error.as_deref(), Some("retained"));
+            assert_eq!(h.app.export_progress.percent, 42.);
+        }
+
+        #[test]
+        fn export_close_intercepts_until_confirmed_or_finished() {
+            let mut h = Harness::new(1);
+            let (worker, tx) = ExportWorker::test_channel();
+            h.app.export_running = Some(worker);
+            let mut close = egui::RawInput::default();
+            close
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(egui::ViewportEvent::Close);
+            let out = h.ctx.run_logic(&close, |ctx| h.app.export_logic(ctx));
+            assert!(out.viewport_commands[&egui::ViewportId::ROOT]
+                .contains(&egui::ViewportCommand::CancelClose));
+            assert!(h.app.confirm_export_exit);
+            h.key(Key::E, Modifiers::COMMAND);
+            assert!(!h.app.export_open);
+            h.click_dialog_text(&tr("export.keep_exporting"));
+            assert!(!h.app.confirm_export_exit);
+            assert!(!h.app.export_running.as_ref().unwrap().is_cancelling());
+
+            let _ = h.ctx.run_logic(&close, |ctx| h.app.export_logic(ctx));
+            tx.send(ExportEvent::Succeeded {
+                output: h._dir.path().join("done.mp4"),
+                log_tail: String::new(),
+            })
+            .unwrap();
+            let _ = h
+                .ctx
+                .run_logic(&Default::default(), |ctx| h.app.export_logic(ctx));
+            assert!(!h.app.confirm_export_exit);
+            assert!(h.app.export_running.is_none());
+
+            let (worker, _tx) = ExportWorker::test_channel();
+            h.app.export_running = Some(worker);
+            let _ = h.ctx.run_logic(&close, |ctx| h.app.export_logic(ctx));
+            let out = h.ctx.run_logic(&Default::default(), |ctx| {
+                h.app.resolve_export_exit(ctx, export::ExitAction::Abort)
+            });
+            assert!(out.viewport_commands[&egui::ViewportId::ROOT]
+                .contains(&egui::ViewportCommand::Close));
+            assert!(h.app.export_running.is_none());
+            let out = h.ctx.run_logic(&close, |ctx| h.app.export_logic(ctx));
+            assert!(!out
+                .viewport_commands
+                .values()
+                .flatten()
+                .any(|cmd| *cmd == egui::ViewportCommand::CancelClose));
         }
 
         #[test]

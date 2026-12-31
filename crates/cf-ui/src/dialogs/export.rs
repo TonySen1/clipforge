@@ -115,6 +115,48 @@ pub struct RunningState {
     pub stage: Option<&'static str>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExitAction {
+    Pending,
+    Continue,
+    Abort,
+}
+
+pub fn confirm_exit(ctx: &Context, p: &Palette) -> ExitAction {
+    let mut action = ExitAction::Pending;
+    let response = modal(Id::unique("clipforge_export_exit"), p).show(ctx, |ui| {
+        if header(
+            ui,
+            p,
+            &tr("export.exit_title"),
+            &tr("export.keep_exporting"),
+        ) {
+            action = ExitAction::Continue;
+        }
+        ui.label(RichText::new(tr("export.exit_message")).color(p.text_secondary));
+        ui.add_space(18.0);
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if primary_button(ui, p, tr("export.keep_exporting")).clicked() {
+                action = ExitAction::Continue;
+            }
+            let abort = RichText::new(tr("export.abort_exit")).color(p.error);
+            if ui
+                .add(egui::Button::new(abort).min_size(egui::vec2(0., Metrics::CONTROL_HEIGHT)))
+                .clicked()
+            {
+                action = ExitAction::Abort;
+            }
+        });
+    });
+    if response.should_close()
+        || (action == ExitAction::Pending && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+    {
+        ExitAction::Continue
+    } else {
+        action
+    }
+}
+
 pub fn show(ctx: &Context, p: &Palette, state: &mut ExportDialogState<'_>) -> ExportAction {
     let mut action = ExportAction::None;
     let response = modal(Id::unique("clipforge_export"), p).show(ctx, |ui| {
@@ -539,6 +581,20 @@ fn trim_fps(fps: f64) -> String {
     }
 }
 
+impl RunningState {
+    pub fn label(&self) -> String {
+        if self.cancelling {
+            tr("export.cancelling")
+        } else {
+            format!("{} {:.0}%", tr("export.progress_label"), self.percent)
+        }
+    }
+
+    pub fn status(&self) -> String {
+        format!("{}  ·  {}", self.label(), format_elapsed(self.elapsed))
+    }
+}
+
 fn format_elapsed(elapsed: std::time::Duration) -> String {
     let total_secs = elapsed.as_secs();
     let hours = total_secs / 3600;
@@ -573,8 +629,6 @@ fn running_body(ui: &mut Ui, p: &Palette, running: &RunningState) {
     });
     ui.add_space(6.0);
     crate::widgets::progress::striped_progress(ui, p, running.percent / 100.0, 14.0);
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(250));
 
     ui.add_space(8.0);
     ui.horizontal(|ui| {

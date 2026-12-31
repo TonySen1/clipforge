@@ -119,15 +119,107 @@ pub enum ExportEvent {
     Cancelled,
 }
 
+#[derive(Default)]
+struct ExportControl {
+    stopped: AtomicBool,
+    #[cfg(windows)]
+    job: std::sync::OnceLock<std::os::windows::io::OwnedHandle>,
+}
+
+impl ExportControl {
+    fn cancelled(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        if let Some(job) = self.job.get() {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the shared control owns the job throughout this call.
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(job.as_raw_handle(), 1)
+            };
+        }
+    }
+
+    // Only the export thread spawns processes. All waves, audio and remuxes
+    // share one non-inheritable job so a crash closes its last handle.
+    #[cfg(windows)]
+    fn job(&self) -> std::io::Result<&std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::*;
+        if let Some(job) = self.job.get() {
+            return Ok(job);
+        }
+        // SAFETY: null selects default security and an unnamed job. Transfer
+        // the only handle to OwnedHandle before any fallible configuration.
+        let job = unsafe {
+            let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if raw.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let job = OwnedHandle::from_raw_handle(raw);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            job
+        };
+        Ok(self.job.get_or_init(|| job))
+    }
+
+    fn spawn(&self, command: &mut Command) -> std::io::Result<Child> {
+        if self.cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        #[cfg(windows)]
+        let job = self.job()?;
+        let mut child = command.spawn()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+            // SAFETY: both handles are live and borrowed for the call.
+            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0
+            {
+                let err = std::io::Error::last_os_error();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+        // Cancellation can race with spawn or job assignment.
+        if self.cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        Ok(child)
+    }
+}
+
 /// Handle to the running export.
 pub struct ExportWorker {
-    cancel: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    cancel: Arc<ExportControl>,
     events: Receiver<ExportEvent>,
     started_at: std::time::Instant,
-    /// Set on cancel so the UI can distinguish "cancelling" from "idle".
-    cancelling: bool,
     separate_cover_pass: bool,
     writing_cover: bool,
+}
+
+impl Drop for ExportWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl ExportWorker {
@@ -138,7 +230,7 @@ impl ExportWorker {
         chapters: Vec<ExportChapter>,
         ctx: egui::Context,
     ) -> Self {
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(ExportControl::default());
         let separate_cover_pass = cover.is_some()
             && !matches!(
                 &job,
@@ -150,19 +242,35 @@ impl ExportWorker {
         let cancel_flag = cancel.clone();
         let (tx, events) = mpsc::channel();
 
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("clipforge-export".to_owned())
             .spawn(move || run_job(job, cover, chapters, cancel_flag, tx, ctx))
             .expect("spawning the export worker");
 
         Self {
+            thread: Some(thread),
             cancel,
             events,
             started_at: std::time::Instant::now(),
-            cancelling: false,
             separate_cover_pass,
             writing_cover: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_channel() -> (Self, Sender<ExportEvent>) {
+        let (tx, events) = mpsc::channel();
+        (
+            Self {
+                thread: None,
+                cancel: Arc::default(),
+                events,
+                started_at: std::time::Instant::now(),
+                separate_cover_pass: false,
+                writing_cover: false,
+            },
+            tx,
+        )
     }
 
     /// Wall-clock time elapsed since the export started.
@@ -172,12 +280,30 @@ impl ExportWorker {
 
     /// Asks the child process to stop.
     pub fn cancel(&mut self) {
-        self.cancelling = true;
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.stop();
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.cancel.stop();
+            thread.thread().unpark();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !thread.is_finished() {
+                if std::time::Instant::now() >= deadline {
+                    log::warn!("Timed out waiting for export cleanup");
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _ = thread.join();
+        }
     }
 
     pub fn is_cancelling(&self) -> bool {
-        self.cancelling
+        self.cancel.cancelled()
     }
 
     /// Drains events, keeping the newest progress update.
@@ -230,7 +356,7 @@ fn run_job(
     job: ExportJob,
     cover: Option<Attachment>,
     chapters: Vec<ExportChapter>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<ExportControl>,
     events: Sender<ExportEvent>,
     ctx: egui::Context,
 ) {
@@ -404,7 +530,7 @@ fn run_job(
             }
         }
     }
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.cancelled() {
         result = JobResult::Cancelled;
     }
     match result {
@@ -523,7 +649,7 @@ fn run_lossless_single(
     plan: &LosslessPlan,
     has_audio: bool,
     chapters_meta: Option<&Path>,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> JobResult {
@@ -548,7 +674,7 @@ fn run_lossless_concat(
     temp: &Path,
     output: &Path,
     chapters_meta: Option<&Path>,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> JobResult {
@@ -581,7 +707,7 @@ fn run_lossless_concat(
         _ => "mpegts",
     };
     for (index, segment) in segments.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.cancelled() {
             let _ = std::fs::remove_dir_all(&work_dir);
             return JobResult::Cancelled;
         }
@@ -727,7 +853,7 @@ fn run_precise(
     temp: &Path,
     output: &Path,
     chapters_meta: Option<&Path>,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> JobResult {
@@ -866,7 +992,7 @@ fn run_precise_chunked(
     container: &str,
     temp: &Path,
     chapters_meta: Option<&Path>,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> JobResult {
@@ -912,7 +1038,7 @@ fn run_precise_chunked_inner(
     work: &Path,
     temp: &Path,
     chapters_meta: Option<&Path>,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> JobResult {
@@ -1004,7 +1130,7 @@ fn run_precise_smart(
     container: &str,
     temp: &Path,
     chapters_meta: Option<&Path>,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> JobResult {
@@ -1043,7 +1169,7 @@ fn run_precise_smart_inner(
     work: &Path,
     temp: &Path,
     chapters_meta: Option<&Path>,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> JobResult {
@@ -1202,7 +1328,7 @@ fn run_parallel_batch(
     work: &Path,
     temp: &Path,
     chapters_meta: Option<&Path>,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> JobResult {
@@ -1258,7 +1384,7 @@ fn run_parallel_batch(
     // progress is still counted so the bar does not stall while it finishes.
     let audio_cell = Arc::new(Mutex::new(Time::ZERO));
     let mut audio_child = match audio_command {
-        Some(command) => match spawn_batch(command, Some(audio_cell.clone()), false) {
+        Some(command) => match spawn_batch(cancel, command, Some(audio_cell.clone()), false) {
             Ok(child) => Some(child),
             Err(err) => {
                 return JobResult::Failed {
@@ -1280,7 +1406,12 @@ fn run_parallel_batch(
             .iter()
             .fold(Time::ZERO, |acc, piece| acc.saturating_add(piece.duration));
         for piece in wave {
-            match spawn_batch(piece.command, Some(Arc::new(Mutex::new(Time::ZERO))), true) {
+            match spawn_batch(
+                cancel,
+                piece.command,
+                Some(Arc::new(Mutex::new(Time::ZERO))),
+                true,
+            ) {
                 Ok(child) => children.push(child),
                 Err(err) => {
                     kill_batch(children.iter_mut());
@@ -1441,11 +1572,12 @@ enum BatchOutcome {
 }
 
 fn spawn_batch(
+    cancel: &ExportControl,
     mut command: Command,
     done: Option<Arc<Mutex<Time>>>,
     counts_as_video: bool,
 ) -> std::io::Result<BatchChild> {
-    let mut child = command.spawn()?;
+    let mut child = cancel.spawn(&mut command)?;
     let stderr = drain_stderr(&mut child);
     let progress = child.stdout.take().map(|stdout| {
         let cell = done
@@ -1516,14 +1648,14 @@ fn wait_batch(
     total: Time,
     base: Time,
     audio: Option<&Arc<Mutex<Time>>>,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> BatchOutcome {
     let mut reported = 0.0f32;
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.cancelled() {
             for child in children.iter_mut() {
                 let _ = child.child.kill();
                 let _ = child.child.wait();
@@ -1575,7 +1707,7 @@ fn wait_batch(
         if all_done {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        std::thread::park_timeout(std::time::Duration::from_millis(80));
     }
 
     let mut log = String::new();
@@ -1591,7 +1723,7 @@ fn wait_batch(
         }
     }
 
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.cancelled() {
         return BatchOutcome::Cancelled;
     }
 
@@ -1621,7 +1753,7 @@ fn run_ffmpeg_with_offset(
     command: Command,
     total: Time,
     offset: Time,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> JobResult {
@@ -1636,7 +1768,7 @@ fn run_ffmpeg_span(
     command: Command,
     total: Time,
     span: (f32, f32),
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> JobResult {
@@ -1649,11 +1781,11 @@ fn run_ffmpeg_mapped(
     total: Time,
     offset: Time,
     percent_span: Option<(f32, f32)>,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> JobResult {
-    let mut child = match command.spawn() {
+    let mut child = match cancel.spawn(&mut command) {
         Ok(child) => child,
         Err(err) => {
             return JobResult::Failed {
@@ -1668,14 +1800,14 @@ fn run_ffmpeg_mapped(
         forward_progress(&mut child, offset, total, percent_span, cancel, events, ctx);
 
     let status = loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.cancelled() {
             let _ = child.kill();
             let _ = child.wait();
             break None;
         }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Ok(None) => std::thread::park_timeout(std::time::Duration::from_millis(50)),
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1733,7 +1865,7 @@ fn forward_progress(
     offset: Time,
     total: Time,
     percent_span: Option<(f32, f32)>,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<ExportControl>,
     events: &Sender<ExportEvent>,
     ctx: &egui::Context,
 ) -> Option<std::thread::JoinHandle<()>> {
@@ -1748,7 +1880,7 @@ fn forward_progress(
         let mut buf = [0u8; 4096];
 
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.cancelled() {
                 break;
             }
             match reader.read(&mut buf) {
@@ -1913,7 +2045,7 @@ mod tests {
                     job,
                     cover,
                     chapters,
-                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(ExportControl::default()),
                     tx,
                     egui::Context::default(),
                 );
@@ -2118,7 +2250,7 @@ mod tests {
                 job,
                 attachment,
                 Vec::new(),
-                Arc::new(AtomicBool::new(false)),
+                Arc::new(ExportControl::default()),
                 tx,
                 egui::Context::default(),
             );
@@ -2180,11 +2312,119 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn cancelling_job_stops_parallel_video_and_audio_without_polling() {
+        let install = cf_core::media::discover(None).unwrap().0;
+        let control = ExportControl::default();
+        let mut children = Vec::new();
+        for video in [false, true, true] {
+            let mut cmd = hidden_command(&install.ffmpeg);
+            let filter = if video {
+                "color=size=16x16"
+            } else {
+                "anullsrc"
+            };
+            cmd.args([
+                "-re", "-f", "lavfi", "-i", filter, "-t", "20", "-f", "null", "-",
+            ])
+            .stderr(Stdio::null());
+            children.push(spawn_batch(&control, cmd, None, video).unwrap());
+        }
+        control.stop();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        for child in &mut children {
+            while child.child.try_wait().unwrap().is_none() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(control.spawn(&mut hidden_command(&install.ffmpeg)).is_err());
+    }
+
+    #[test]
+    fn worker_stops_live_ffmpeg_and_cleans_staging() {
+        use std::time::{Duration, Instant};
+        let install = Arc::new(cf_core::media::discover(None).unwrap().0);
+        for cancel_first in [true, false] {
+            // Hold the input open without sending data. The connection is
+            // both a spawn barrier and an observable process-lifetime check.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let output = dir.path().join("out.mp4");
+            std::fs::write(&output, b"original").unwrap();
+            let temp = temp_path(&output);
+            let id = cf_core::SourceId(1);
+            let total = Time::from_secs(5.);
+            let job = ExportJob::LosslessConcat {
+                install: install.clone(),
+                label: "shutdown".into(),
+                sources: vec![JobSource {
+                    id,
+                    path: format!("tcp://{}", listener.local_addr().unwrap()).into(),
+                    has_audio: false,
+                }],
+                segments: vec![LosslessCut {
+                    requested: cf_core::media::export::Segment {
+                        source_id: id,
+                        source_in: Time::ZERO,
+                        source_out: total,
+                        timeline_start: Time::ZERO,
+                        timeline_end: total,
+                    },
+                    start: Time::ZERO,
+                    end: total,
+                    video_cutoff: None,
+                }],
+                output: output.clone(),
+                total,
+            };
+            let mut worker = ExportWorker::start(job, None, vec![], egui::Context::default());
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("ffmpeg did not connect: {e}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert!(temp.with_extension("segments").is_dir());
+            std::fs::write(&temp, b"partial").unwrap();
+            if cancel_first {
+                worker.cancel();
+                worker.shutdown();
+                assert!(matches!(
+                    worker.drain().outcome,
+                    Some(ExportEvent::Cancelled)
+                ));
+            }
+            drop(worker);
+            match socket.read(&mut [0]) {
+                Ok(0) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("ffmpeg still connected: {other:?}"),
+            }
+            assert!(!temp.exists());
+            assert!(!temp.with_extension("segments").exists());
+            assert_eq!(std::fs::read(output).unwrap(), b"original");
+        }
+    }
+
+    #[test]
     fn cancel_flag_is_observable() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        assert!(!cancel.load(Ordering::Relaxed));
-        cancel.store(true, Ordering::Relaxed);
-        assert!(cancel.load(Ordering::Relaxed));
+        let cancel = Arc::new(ExportControl::default());
+        assert!(!cancel.cancelled());
+        cancel.stop();
+        assert!(cancel.cancelled());
     }
 
     #[test]
@@ -2255,7 +2495,7 @@ mod tests {
             },
             None,
             chapters.clone(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(ExportControl::default()),
             tx,
             egui::Context::default(),
         );
@@ -2291,7 +2531,7 @@ mod tests {
             },
             None,
             chapters.clone(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(ExportControl::default()),
             tx,
             egui::Context::default(),
         );
@@ -2330,7 +2570,7 @@ mod tests {
             },
             None,
             chapters,
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(ExportControl::default()),
             tx,
             egui::Context::default(),
         );

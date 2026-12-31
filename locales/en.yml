@@ -255,6 +255,11 @@ export:
   close: Close
   hide: Hide
   cancel: Cancel
+  progress_label: Exporting
+  exit_title: Stop export and quit?
+  exit_message: A video is being exported. Quitting will stop the export and remove temporary files.
+  keep_exporting: Continue exporting
+  abort_exit: Stop export and quit
   cancelling: Cancelling…
   exporting: Exporting…
   elapsed: Elapsed

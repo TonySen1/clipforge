@@ -35,7 +35,7 @@ pub fn is_caption(x: i32, y: i32, width: i32) -> bool {
         && ((x as f32) < brand || (x as f32 >= left && ((width - x) as f32) > right))
 }
 
-pub fn buttons(ui: &mut Ui, p: &Palette) {
+pub fn buttons(ui: &mut Ui, p: &Palette, export_modal: bool) {
     use ViewportCommand::{Close, Maximized, Minimized};
     let zoomed = maximized(ui);
     ui.spacing_mut().item_spacing.x = 0.;
@@ -93,7 +93,17 @@ pub fn buttons(ui: &mut Ui, p: &Palette) {
                 paint.line_segment([r.left_center(), r.right_center()], pen);
             }
         }
-        if response.on_hover_text(label).clicked() {
+        // The modal backdrop covers our client-side X. Keep this system
+        // action available without enabling any of the editor underneath.
+        let close_over_export = close
+            && export_modal
+            && ui.input(|i| {
+                i.pointer.primary_clicked()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|pos| rect.contains(pos))
+            });
+        if response.on_hover_text(label).clicked() || close_over_export {
             ui.ctx().send_viewport_cmd(command);
         }
     }
